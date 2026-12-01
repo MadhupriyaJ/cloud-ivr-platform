@@ -22,6 +22,13 @@ import { HospitalModule } from './modules/hospital/hospital.module';
 import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { IvrEngineModule } from './modules/ivr-engine/ivr-engine.module';
 import { AppCacheModule } from './common/cache.module';
+import { AuditModule } from './modules/audit/audit.module';
+import { AuthModule } from './modules/auth/auth.module';
+import { DataProtectionModule } from './modules/data-protection/data-protection.module';
+import { RedisModule } from './common/redis.service';
+import { TelemetryModule } from './common/telemetry';
+import { HealthController, MetricsController } from './common/health.controller';
+import { ClusterModule } from './modules/cluster/cluster.module';
 
 @Module({
   imports: [
@@ -36,6 +43,11 @@ import { AppCacheModule } from './common/cache.module';
       exclude: ['/api{*path}', '/ws{*path}', '/health'],
     }),
     AppCacheModule,
+    RedisModule,
+    TelemetryModule,
+    AuditModule,
+    AuthModule,
+    DataProtectionModule,
     EscalationEventsModule,
     AgentsModule,
     ConversationsModule,
@@ -51,7 +63,8 @@ import { AppCacheModule } from './common/cache.module';
     AnalyticsModule,
     IvrEngineModule,
     TelephonyModule,
+    ClusterModule,
   ],
-  controllers: [AppController],
+  controllers: [AppController, HealthController, MetricsController],
 })
 export class AppModule {}

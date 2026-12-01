@@ -6,7 +6,6 @@ import {
   ResetPasswordChanged,
   ResetPasswordCheckEmail,
   ResetPasswordEnterEmail,
-  Signup,
   TwoFactorAuth
 } from './pages/jwt';
 import { AuthBrandedLayout } from '@/layouts/auth-branded';
@@ -18,7 +17,8 @@ const AuthPage = () => (
     <Route element={<AuthBrandedLayout />}>
       <Route index element={<Login />} />
       <Route path="/login" element={<Login />} />
-      <Route path="/signup" element={<Signup />} />
+      {/* Staff accounts are created by administrators: no self sign-up. */}
+      <Route path="/signup" element={<Navigate to="/auth/login" replace />} />
       <Route path="/2fa" element={<TwoFactorAuth />} />
       <Route path="/check-email" element={<CheckEmail />} />
       <Route path="/reset-password" element={<ResetPassword />} />
@@ -31,7 +31,7 @@ const AuthPage = () => (
 
     <Route element={<AuthLayout />}>
       <Route path="/classic/login" element={<Login />} />
-      <Route path="/classic/signup" element={<Signup />} />
+      <Route path="/classic/signup" element={<Navigate to="/auth/login" replace />} />
       <Route path="/classic/2fa" element={<TwoFactorAuth />} />
       <Route path="/classic/check-email" element={<CheckEmail />} />
       <Route path="/classic/reset-password" element={<ResetPassword />} />

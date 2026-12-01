@@ -27,7 +27,13 @@ const WHITE = '\x1b[37m';
 async function api(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...options.headers },
+    headers: {
+      'Content-Type': 'application/json',
+      // The API needs a staff token: copy one from the browser (signed in) or
+      // POST /api/auth/login, then set IVR_ACCESS_TOKEN.
+      ...(process.env.IVR_ACCESS_TOKEN ? { Authorization: `Bearer ${process.env.IVR_ACCESS_TOKEN}` } : {}),
+      ...options.headers,
+    },
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);

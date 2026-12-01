@@ -3,10 +3,12 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { In, LessThan, Repository } from 'typeorm';
 import {
   ESCALATION_OPEN_STATUSES,
   EscalationEntity,
@@ -18,6 +20,7 @@ import { CloseEscalationDto } from './dto/escalation-action.dto';
 import { EscalationEventsService } from './escalation-events.service';
 import { AgentsService } from '../agents/agents.service';
 import { ConversationsService } from '../conversations/conversations.service';
+import { TelemetryService } from '../../common/telemetry';
 
 const PRIORITY_RANK: Record<EscalationPriority, number> = {
   urgent: 0,
@@ -33,9 +36,36 @@ export type EscalationListFilter = {
   limit?: number;
 };
 
+/**
+ * An agent who was handed an escalation but has not accepted it within this
+ * many seconds is assumed away: the escalation goes back to the queue.
+ * ESCALATION_ACCEPT_TIMEOUT_SECONDS=0 turns the timeout off.
+ */
+function acceptTimeoutSeconds(): number {
+  const raw = Number(process.env.ESCALATION_ACCEPT_TIMEOUT_SECONDS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 120;
+}
+
+const SWEEP_INTERVAL_MS = 30_000;
+
 @Injectable()
-export class EscalationsService implements OnModuleInit {
+export class EscalationsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(EscalationsService.name);
+  private sweepTimer: NodeJS.Timeout | null = null;
+  /**
+   * Agents who let an escalation time out are not offered the same one again
+   * automatically (they can still pick it from the queue themselves).
+   */
+  private readonly declinedBy = new Map<string, Set<string>>();
+  /** Distributed lock for queue work (Redis); runs directly on a single instance. */
+  private lock: (name: string, task: () => Promise<void>) => Promise<boolean> = async (_name, task) => {
+    await task();
+    return true;
+  };
+
+  useLock(lock: (name: string, task: () => Promise<void>) => Promise<boolean>): void {
+    this.lock = lock;
+  }
 
   constructor(
     @InjectRepository(EscalationEntity)
@@ -43,6 +73,7 @@ export class EscalationsService implements OnModuleInit {
     private readonly agentsService: AgentsService,
     private readonly conversationsService: ConversationsService,
     private readonly events: EscalationEventsService,
+    @Optional() private readonly telemetry?: TelemetryService,
   ) {}
 
   onModuleInit(): void {
@@ -54,6 +85,65 @@ export class EscalationsService implements OnModuleInit {
         );
       }
     });
+
+    if (acceptTimeoutSeconds() > 0) {
+      this.sweepTimer = setInterval(() => {
+        void this.lock('escalations:sweep', async () => {
+          await this.requeueUnaccepted();
+          // Also catches dispatches skipped while another instance held the dispatch lock.
+          await this.dispatchQueued();
+        }).catch((error) => this.logger.error(`Accept-timeout sweep failed: ${String(error)}`));
+      }, SWEEP_INTERVAL_MS);
+      this.sweepTimer.unref?.();
+    }
+  }
+
+  onModuleDestroy(): void {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+  }
+
+  /** Put assigned-but-never-accepted escalations back on the queue. */
+  async requeueUnaccepted(now = new Date()): Promise<number> {
+    const timeout = acceptTimeoutSeconds();
+    if (timeout <= 0) return 0;
+    const stale = await this.repository.find({
+      where: { status: 'assigned', assignedAt: LessThan(new Date(now.getTime() - timeout * 1000)) },
+      take: 50,
+    });
+    for (const escalation of stale) {
+      if (escalation.assignedAgentId) {
+        const declined = this.declinedBy.get(escalation.escalationId) ?? new Set<string>();
+        declined.add(escalation.assignedAgentId.toLowerCase());
+        this.declinedBy.set(escalation.escalationId, declined);
+      }
+      await this.requeue(escalation.escalationId, `not accepted within ${timeout}s`);
+    }
+    if (stale.length) {
+      this.logger.warn(`Requeued ${stale.length} escalation(s) that no agent accepted in time`);
+    }
+    return stale.length;
+  }
+
+  /**
+   * The caller left (browser closed, call hung up) while still waiting.
+   *
+   * `pending`/`queued` requests are always closed as abandoned. An `assigned`
+   * one is closed only when `includeAssigned` is set — on a phone call the
+   * stream also ends because the call was transferred to that agent.
+   * Accepted escalations stay open: the agent is handling them (call back).
+   */
+  async abandonIfUnanswered(
+    conversationId: string,
+    note: string,
+    options: { includeAssigned?: boolean } = { includeAssigned: true },
+  ): Promise<EscalationEntity | null> {
+    const open = await this.findOpenByConversation(conversationId);
+    if (!open) return null;
+    const waiting = open.status === 'pending' || open.status === 'queued';
+    const unaccepted = open.status === 'assigned' && options.includeAssigned;
+    // A queued phone call that was moved to the fallback number is not abandoned.
+    if (!(waiting || unaccepted) || (!options.includeAssigned && open.transferTarget)) return null;
+    return this.close(open.escalationId, { outcome: 'abandoned', resolutionNotes: note } as CloseEscalationDto);
   }
 
   async list(filter: EscalationListFilter = {}): Promise<EscalationEntity[]> {
@@ -152,6 +242,7 @@ export class EscalationsService implements OnModuleInit {
       .catch((error) => this.logger.warn(`Could not flag conversation escalated: ${String(error)}`));
 
     this.events.publish({ type: 'escalation.created', escalation: saved });
+    this.telemetry?.event('escalation.created', { priority: saved.priority, skillGroup: saved.skillGroup ?? 'default' });
 
     // Explicit agent wins; otherwise route by skill group.
     const targetAgentId =
@@ -255,6 +346,8 @@ export class EscalationsService implements OnModuleInit {
       return escalation;
     }
 
+    this.declinedBy.delete(escalationId);
+    if (payload.outcome === 'abandoned') this.telemetry?.event('calls.abandoned');
     const updated = await this.transition(escalation, {
       status: payload.outcome ?? 'resolved',
       closedAt: new Date(),
@@ -381,6 +474,15 @@ export class EscalationsService implements OnModuleInit {
 
   /** Hand queued escalations to whoever is free, highest priority first. */
   async dispatchQueued(): Promise<number> {
+    // One dispatcher at a time across instances, or two could assign the same escalation.
+    let dispatched = 0;
+    await this.lock('escalations:dispatch', async () => {
+      dispatched = await this.dispatchQueuedNow();
+    });
+    return dispatched;
+  }
+
+  private async dispatchQueuedNow(): Promise<number> {
     const waiting = await this.repository.find({
       where: { status: In(['pending', 'queued'] as EscalationStatus[]) },
       order: { escalatedAt: 'ASC' },
@@ -395,9 +497,12 @@ export class EscalationsService implements OnModuleInit {
 
     let dispatched = 0;
     for (const escalation of ordered) {
-      const agentId = await this.pickAgent(escalation.skillGroup ?? undefined);
+      const agentId = await this.pickAgent(
+        escalation.skillGroup ?? undefined,
+        this.declinedBy.get(escalation.escalationId),
+      );
       if (!agentId) {
-        break; // Nobody free; the rest of the queue waits too.
+        continue; // Nobody (else) free for this one; later ones may still fit.
       }
       await this.assign(escalation.escalationId, agentId);
       dispatched += 1;
@@ -409,9 +514,10 @@ export class EscalationsService implements OnModuleInit {
     return dispatched;
   }
 
-  private async pickAgent(skillGroup?: string): Promise<string | null> {
+  private async pickAgent(skillGroup?: string, exclude?: Set<string>): Promise<string | null> {
     const candidates = await this.agentsService.listAvailable(skillGroup);
-    return candidates[0]?.agentId ?? null;
+    const choice = candidates.find((agent) => !exclude?.has(agent.agentId.toLowerCase()));
+    return choice?.agentId ?? null;
   }
 
   /** Persist a state change, always stamping UpdatedAt. */

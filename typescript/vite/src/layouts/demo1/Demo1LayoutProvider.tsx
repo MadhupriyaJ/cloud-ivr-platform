@@ -1,5 +1,7 @@
 /* eslint-disable no-unused-vars */
 import { createContext, type PropsWithChildren, useContext, useEffect, useState } from 'react';
+import { useAuthContext } from '@/auth/useAuthContext';
+import { menuForPermissions } from '@/config/menu.config';
 import { useLocation } from 'react-router';
 import { useMenuChildren } from '@/components/menu';
 import { MENU_SIDEBAR } from '@/config/menu.config';
@@ -63,10 +65,13 @@ const useDemo1Layout = () => useContext(Demo1LayoutContext);
 const Demo1LayoutProvider = ({ children }: PropsWithChildren) => {
   const { pathname } = useLocation(); // Gets the current path
   const { setMenuConfig } = useMenus(); // Accesses menu configuration methods
-  const secondaryMenu = useMenuChildren(pathname, MENU_SIDEBAR, 0); // Retrieves the secondary menu
+  const { hasPermission } = useAuthContext();
+  // Only the pages this user's role may open.
+  const sidebarMenu = menuForPermissions(MENU_SIDEBAR, hasPermission);
+  const secondaryMenu = useMenuChildren(pathname, sidebarMenu, 0); // Retrieves the secondary menu
 
   // Sets the primary and secondary menu configurations
-  setMenuConfig('primary', MENU_SIDEBAR);
+  setMenuConfig('primary', sidebarMenu);
   setMenuConfig('secondary', secondaryMenu);
 
   const { getLayout, updateLayout, setCurrentLayout } = useLayout(); // Layout management methods

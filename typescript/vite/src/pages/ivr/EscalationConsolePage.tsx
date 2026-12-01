@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { websocketTicket, withTicket } from '@/auth/session';
 import { Container } from '@/components';
 import {
   acceptEscalation,
@@ -120,9 +121,17 @@ const EscalationConsolePage = () => {
     let retry: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
 
-    const connect = () => {
+    const connect = async () => {
       if (disposed) return;
-      socket = new WebSocket(url);
+      let ticket: string;
+      try {
+        ticket = await websocketTicket('agent_desk');
+      } catch {
+        retry = setTimeout(() => void connect(), 5000);
+        return;
+      }
+      if (disposed) return;
+      socket = new WebSocket(withTicket(url, ticket));
 
       socket.onopen = () => setLive(true);
 
@@ -144,14 +153,14 @@ const EscalationConsolePage = () => {
       socket.onclose = () => {
         setLive(false);
         if (!disposed) {
-          retry = setTimeout(connect, 3000);
+          retry = setTimeout(() => void connect(), 3000);
         }
       };
 
       socket.onerror = () => socket?.close();
     };
 
-    connect();
+    void connect();
 
     return () => {
       disposed = true;

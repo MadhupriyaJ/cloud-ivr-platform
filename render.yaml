@@ -9,7 +9,8 @@ services:
       npm install
       npm run build:all
     startCommand: node dist/main.js
-    healthCheckPath: /api/analytics/health
+    # Readiness: 503 when the database (or a configured Redis) is down.
+    healthCheckPath: /api/health/ready
     envVars:
       - key: NODE_ENV
         value: production
@@ -41,6 +42,16 @@ services:
       - key: AZURE_SPEECH_API_KEY
         sync: false
       # Telephony: inbound phone number -> IVR, and live escalation transfers.
+      # Staff authentication: 32+ random characters, set in the Render dashboard.
+      - key: AUTH_JWT_SECRET
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      # Monitoring (optional) and multi-instance coordination (optional).
+      - key: APPLICATIONINSIGHTS_CONNECTION_STRING
+        sync: false
+      - key: REDIS_URL
+        sync: false
       - key: PUBLIC_BASE_URL
         sync: false
       - key: TWILIO_ACCOUNT_SID
@@ -54,6 +65,14 @@ services:
       - key: TELEPHONY_DEFAULT_DOMAIN
         value: hospital
       - key: TELEPHONY_FALLBACK_AGENT_NUMBER
+        sync: false
+      # Emergency desk for emergency calls (docs/EMERGENCY_FALLBACK.md).
+      - key: TELEPHONY_EMERGENCY_NUMBER
+        sync: false
+      # Set to true once the database accepts TLS (required for production; see
+      # docs/AUDIT_AND_DATA_PROTECTION.md). Left to the dashboard so a server
+      # without TLS does not stop the next deploy.
+      - key: MSSQL_ENCRYPT
         sync: false
       - key: VITE_BACKEND_HTTP_URL
         fromService:

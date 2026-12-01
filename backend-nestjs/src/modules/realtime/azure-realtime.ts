@@ -30,11 +30,38 @@ export type RealtimeTool = {
   parameters: Record<string, unknown>;
 };
 
-export type TurnDetection = {
-  threshold: number;
-  silenceDurationMs: number;
-  prefixPaddingMs: number;
-};
+/**
+ * How the service decides the caller has finished speaking.
+ *
+ * `semantic_vad` (default) judges from the words themselves, so a caller
+ * pausing in the middle of a phone number or a sentence is not cut off;
+ * `server_vad` ends the turn after a fixed silence. Both stop the assistant
+ * when the caller starts talking (barge-in).
+ */
+export type TurnDetection =
+  | { type: 'semantic_vad'; eagerness: 'low' | 'medium' | 'high' | 'auto' }
+  | { type: 'server_vad'; threshold: number; silenceDurationMs: number; prefixPaddingMs: number };
+
+/** Turn detection for a channel, overridable with IVR_TURN_DETECTION / IVR_VAD_EAGERNESS. */
+export function turnDetectionFor(channel: 'browser' | 'phone'): TurnDetection {
+  const mode = (process.env.IVR_TURN_DETECTION || '').trim().toLowerCase();
+  if (mode === 'server_vad') {
+    return channel === 'phone'
+      ? { type: 'server_vad', threshold: 0.55, silenceDurationMs: 600, prefixPaddingMs: 300 }
+      : { type: 'server_vad', threshold: 0.6, silenceDurationMs: 600, prefixPaddingMs: 300 };
+  }
+  const eagerness = (process.env.IVR_VAD_EAGERNESS || '').trim().toLowerCase();
+  return {
+    type: 'semantic_vad',
+    eagerness: ['low', 'medium', 'high', 'auto'].includes(eagerness) ? (eagerness as any) : 'auto',
+  };
+}
+
+/** Input noise reduction (IVR_NOISE_REDUCTION = near_field | far_field | off). */
+function noiseReduction(): Record<string, string> | null {
+  const value = (process.env.IVR_NOISE_REDUCTION || 'near_field').trim().toLowerCase();
+  return value === 'near_field' || value === 'far_field' ? { type: value } : null;
+}
 
 /** Lets the model hand the caller to a human agent (phone and browser). */
 export const ESCALATE_TO_HUMAN_TOOL: RealtimeTool = {
@@ -53,12 +80,21 @@ export const ESCALATE_TO_HUMAN_TOOL: RealtimeTool = {
         description: 'urgent for medical emergencies or fraud, high when the caller is upset.',
       },
       summary: { type: 'string', description: 'One or two sentences summarising what the caller needs.' },
+      emergency: {
+        type: 'boolean',
+        description:
+          'true only for a medical emergency (chest pain, trouble breathing, unconscious, heavy bleeding, stroke signs, suicide risk). The call then goes straight to the emergency team.',
+      },
     },
     required: ['reason'],
   },
 };
 
-/** Default transcription model for caller speech; override per deployment. */
+/**
+ * Default transcription model for caller speech. whisper-1 needs no separate
+ * deployment; gpt-4o-transcribe / gpt-4o-mini-transcribe are more accurate
+ * but must be deployed under that name and set in AZURE_OPENAI_TRANSCRIPTION_MODEL.
+ */
 const DEFAULT_TRANSCRIPTION_MODEL = 'whisper-1';
 
 export function isRealtimeConfigured(): boolean {
@@ -103,6 +139,8 @@ export function buildSessionUpdate(options: {
   tools?: RealtimeTool[];
   /** ISO-639-1 hint for caller transcription; omit to auto-detect. */
   transcriptionLanguage?: string;
+  /** Words the caller is likely to say (doctor, department names) so they are spelled right. */
+  transcriptionPrompt?: string;
 }): Record<string, unknown> {
   const transcriptionModel =
     (process.env.AZURE_OPENAI_TRANSCRIPTION_MODEL || '').trim() || DEFAULT_TRANSCRIPTION_MODEL;
@@ -110,23 +148,38 @@ export function buildSessionUpdate(options: {
   if (options.transcriptionLanguage) {
     transcription.language = options.transcriptionLanguage;
   }
+  if (options.transcriptionPrompt?.trim()) {
+    transcription.prompt = options.transcriptionPrompt.trim().slice(0, 900);
+  }
+
+  const turn = options.turnDetection;
+  const turnDetection: Record<string, unknown> =
+    turn.type === 'semantic_vad'
+      ? { type: 'semantic_vad', eagerness: turn.eagerness }
+      : {
+          type: 'server_vad',
+          threshold: turn.threshold,
+          silence_duration_ms: turn.silenceDurationMs,
+          prefix_padding_ms: turn.prefixPaddingMs,
+        };
+  // Answer when the caller stops, and stop talking when the caller starts.
+  turnDetection.create_response = true;
+  turnDetection.interrupt_response = true;
+
+  const input: Record<string, unknown> = {
+    format: audioFormat(options.codec),
+    transcription,
+    turn_detection: turnDetection,
+  };
+  const reduction = noiseReduction();
+  if (reduction) input.noise_reduction = reduction;
 
   const session: Record<string, unknown> = {
     type: 'realtime',
     instructions: options.instructions,
     output_modalities: ['audio'],
     audio: {
-      input: {
-        format: audioFormat(options.codec),
-        transcription,
-        turn_detection: {
-          type: 'server_vad',
-          threshold: options.turnDetection.threshold,
-          silence_duration_ms: options.turnDetection.silenceDurationMs,
-          prefix_padding_ms: options.turnDetection.prefixPaddingMs,
-          create_response: true,
-        },
-      },
+      input,
       output: {
         format: audioFormat(options.codec),
         voice: options.voice || 'alloy',
@@ -142,6 +195,11 @@ export function buildSessionUpdate(options: {
   return { type: 'session.update', session };
 }
 
+/** Replace only the session instructions (e.g. when the caller's reply language changes). */
+export function buildInstructionsUpdate(instructions: string): Record<string, unknown> {
+  return { type: 'session.update', session: { type: 'realtime', instructions } };
+}
+
 /** Ask the model to speak one response with turn-specific instructions. */
 export function buildResponseCreate(instructions: string): Record<string, unknown> {
   return { type: 'response.create', response: { instructions } };
@@ -152,7 +210,10 @@ export type RealtimeEventKind =
   | 'assistant_audio'
   | 'assistant_text'
   | 'caller_transcript'
+  | 'caller_transcript_delta'
+  | 'caller_transcript_failed'
   | 'caller_speech_started'
+  | 'caller_speech_stopped'
   | 'function_call'
   | 'response_done'
   | 'error'
@@ -166,7 +227,10 @@ const EVENT_KINDS: Record<string, RealtimeEventKind> = {
   'conversation.item.audio_transcription.completed': 'caller_transcript',
   // Names shared by both protocols
   'conversation.item.input_audio_transcription.completed': 'caller_transcript',
+  'conversation.item.input_audio_transcription.delta': 'caller_transcript_delta',
+  'conversation.item.input_audio_transcription.failed': 'caller_transcript_failed',
   'input_audio_buffer.speech_started': 'caller_speech_started',
+  'input_audio_buffer.speech_stopped': 'caller_speech_stopped',
   'response.function_call_arguments.done': 'function_call',
   'response.created': 'response_created',
   'response.done': 'response_done',
@@ -195,11 +259,15 @@ export class RealtimeToolRunner {
   private pending = 0;
   private responseActive = false;
   private needsFollowUp = false;
+  /** Bumped when the caller interrupts; results of older calls then need no follow-up. */
+  private generation = 0;
 
   constructor(
     private readonly send: (event: Record<string, unknown>) => void,
     private readonly execute: (name: string, args: Record<string, any>) => Promise<unknown>,
     private readonly onError: (name: string, error: unknown) => void = () => undefined,
+    /** Extra fields for the follow-up `response` (e.g. instructions pinning the reply language). */
+    private readonly followUp: () => Record<string, unknown> | undefined = () => undefined,
   ) {}
 
   onResponseCreated(): void {
@@ -209,6 +277,16 @@ export class RealtimeToolRunner {
   onResponseDone(): void {
     this.responseActive = false;
     this.maybeContinue();
+  }
+
+  /**
+   * The caller started talking. Their new turn gets its own response from the
+   * turn detector (and that response sees every tool result), so a follow-up
+   * for calls made before the interruption would only talk over them.
+   */
+  onCallerInterrupted(): void {
+    this.generation += 1;
+    this.needsFollowUp = false;
   }
 
   /** Handle a `response.function_call_arguments.done` event. */
@@ -222,7 +300,7 @@ export class RealtimeToolRunner {
     }
 
     this.pending += 1;
-    this.needsFollowUp = true;
+    const generation = this.generation;
     let output: unknown;
     try {
       output = await this.execute(name, args);
@@ -236,6 +314,7 @@ export class RealtimeToolRunner {
       item: { type: 'function_call_output', call_id: event.call_id, output: JSON.stringify(output ?? {}) },
     });
     this.pending -= 1;
+    if (generation === this.generation) this.needsFollowUp = true;
     this.maybeContinue();
   }
 
@@ -243,6 +322,79 @@ export class RealtimeToolRunner {
     if (this.responseActive || this.pending > 0 || !this.needsFollowUp) return;
     this.needsFollowUp = false;
     this.responseActive = true;
-    this.send({ type: 'response.create' });
+    const response = this.followUp();
+    this.send(response ? { type: 'response.create', response } : { type: 'response.create' });
   }
+}
+
+/**
+ * Barge-in bookkeeping for the assistant item currently being spoken.
+ *
+ * When the caller interrupts, the model must be told how much of its reply
+ * the caller actually heard (`conversation.item.truncate`); otherwise it
+ * believes it said the whole sentence and the conversation drifts.
+ */
+export class AssistantPlayback {
+  private itemId: string | null = null;
+  private sentMs = 0;
+
+  /** @param bytesPerMs 48 for 24 kHz PCM16, 8 for 8 kHz G.711 μ-law. */
+  constructor(private readonly bytesPerMs: number) {}
+
+  get currentItemId(): string | null {
+    return this.itemId;
+  }
+
+  /** Account one audio delta; returns true when it starts a new item. */
+  onAudioDelta(itemId: string | undefined, base64Audio: string): boolean {
+    const isNew = Boolean(itemId) && itemId !== this.itemId;
+    if (isNew) {
+      this.itemId = itemId!;
+      this.sentMs = 0;
+    }
+    this.sentMs += Buffer.byteLength(base64Audio, 'base64') / this.bytesPerMs;
+    return isNew;
+  }
+
+  /**
+   * The truncate event for an interruption after `playedMs` of the item, or
+   * null when the caller already heard all of it. Clears the item either way.
+   */
+  interrupt(playedMs: number, itemId: string | null = this.itemId): Record<string, unknown> | null {
+    if (!this.itemId || itemId !== this.itemId) return null;
+    const sent = Math.floor(this.sentMs);
+    const heard = Math.max(0, Math.min(Math.floor(playedMs), sent));
+    const event =
+      heard >= sent
+        ? null
+        : { type: 'conversation.item.truncate', item_id: this.itemId, content_index: 0, audio_end_ms: heard };
+    this.itemId = null;
+    this.sentMs = 0;
+    return event;
+  }
+}
+
+/**
+ * Instructions for the reply that follows a tool result.
+ *
+ * Measured: after a tool call (slot times, doctor names) the model answered
+ * English callers in Tamil in up to 4 of 5 calls, whatever the session
+ * instructions said. For that one response the caller's language — detected
+ * from the transcript when the signal is clear — is stated outright. The
+ * transcript's words are not quoted: they can be misheard, and the model
+ * hears the audio itself. When the language is unclear nothing is added.
+ * `response.instructions` replaces the session instructions for the
+ * response, so the full instructions are repeated.
+ */
+export function followUpInstructions(
+  sessionInstructions: string,
+  callerLanguage: string | null,
+): Record<string, unknown> | undefined {
+  if (!callerLanguage) return undefined;
+  const mix = callerLanguage === 'English' ? '' : ', keeping any English words the caller uses';
+  return {
+    instructions:
+      `${sessionInstructions} For this reply: the caller is speaking ${callerLanguage}. ` +
+      `Reply only in ${callerLanguage}${mix}. Doctor names and tool results never change the language.`,
+  };
 }

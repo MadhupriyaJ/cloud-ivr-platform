@@ -4,7 +4,6 @@ import clsx from 'clsx';
 import * as Yup from 'yup';
 import { useFormik } from 'formik';
 import { KeenIcon } from '@/components';
-import { toAbsoluteUrl } from '@/utils';
 import { useAuthContext } from '@/auth';
 import { useLayout } from '@/providers';
 import { Alert } from '@/components';
@@ -13,27 +12,33 @@ const loginSchema = Yup.object().shape({
   email: Yup.string()
     .email('Wrong email format')
     .min(3, 'Minimum 3 symbols')
-    .max(50, 'Maximum 50 symbols')
+    .max(180, 'Maximum 180 symbols')
     .required('Email is required'),
   password: Yup.string()
-    .min(3, 'Minimum 3 symbols')
-    .max(50, 'Maximum 50 symbols')
+    .min(1, 'Password is required')
+    .max(128, 'Maximum 128 symbols')
     .required('Password is required'),
   remember: Yup.boolean()
 });
 
 const initialValues = {
-  email: 'demo@keenthemes.com',
-  password: 'demo1234',
-  remember: false
+  email: localStorage.getItem('email') || '',
+  password: '',
+  remember: Boolean(localStorage.getItem('email'))
 };
+
+/** Only same-app paths, so ?next= cannot send the user to another site. */
+function safeNext(value: string | null): string | null {
+  return value && value.startsWith('/') && !value.startsWith('//') && !value.startsWith('/auth/') ? value : null;
+}
 
 const Login = () => {
   const [loading, setLoading] = useState(false);
   const { login } = useAuthContext();
   const navigate = useNavigate();
   const location = useLocation();
-  const from = location.state?.from?.pathname || '/';
+  const from =
+    safeNext(new URLSearchParams(location.search).get('next')) || location.state?.from?.pathname || '/';
   const [showPassword, setShowPassword] = useState(false);
   const { currentLayout } = useLayout();
 
@@ -57,8 +62,8 @@ const Login = () => {
         }
 
         navigate(from, { replace: true });
-      } catch {
-        setStatus('The login details are incorrect');
+      } catch (error) {
+        setStatus(error instanceof Error && error.message ? error.message : 'Sign in failed.');
         setSubmitting(false);
       }
       setLoading(false);
@@ -78,50 +83,11 @@ const Login = () => {
         noValidate
       >
         <div className="text-center mb-2.5">
-          <h3 className="text-lg font-semibold text-gray-900 leading-none mb-2.5">Sign in</h3>
-          <div className="flex items-center justify-center font-medium">
-            <span className="text-2sm text-gray-600 me-1.5">Need an account?</span>
-            <Link
-              to={currentLayout?.name === 'auth-branded' ? '/auth/signup' : '/auth/classic/signup'}
-              className="text-2sm link"
-            >
-              Sign up
-            </Link>
+          <h3 className="text-lg font-semibold text-gray-900 leading-none mb-2.5">Staff sign in</h3>
+          <div className="text-2sm text-gray-600">
+            Hospital IVR administration. Accounts are created by your administrator.
           </div>
         </div>
-
-        <div className="grid grid-cols-2 gap-2.5">
-          <a href="#" className="btn btn-light btn-sm justify-center">
-            <img
-              src={toAbsoluteUrl('/media/brand-logos/google.svg')}
-              className="size-3.5 shrink-0"
-            />
-            Use Google
-          </a>
-
-          <a href="#" className="btn btn-light btn-sm justify-center">
-            <img
-              src={toAbsoluteUrl('/media/brand-logos/apple-black.svg')}
-              className="size-3.5 shrink-0 dark:hidden"
-            />
-            <img
-              src={toAbsoluteUrl('/media/brand-logos/apple-white.svg')}
-              className="size-3.5 shrink-0 light:hidden"
-            />
-            Use Apple
-          </a>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <span className="border-t border-gray-200 w-full"></span>
-          <span className="text-2xs text-gray-500 font-medium uppercase">Or</span>
-          <span className="border-t border-gray-200 w-full"></span>
-        </div>
-
-        <Alert variant="primary">
-          Use <span className="font-semibold text-gray-900">demo@keenthemes.com</span> username and{' '}
-          <span className="font-semibold text-gray-900">demo1234</span> password.
-        </Alert>
 
         {formik.status && <Alert variant="danger">{formik.status}</Alert>}
 
@@ -129,8 +95,9 @@ const Login = () => {
           <label className="form-label text-gray-900">Email</label>
           <label className="input">
             <input
-              placeholder="Enter username"
-              autoComplete="off"
+              placeholder="you@hospital.in"
+              type="email"
+              autoComplete="username"
               {...formik.getFieldProps('email')}
               className={clsx('form-control', {
                 'is-invalid': formik.touched.email && formik.errors.email
@@ -162,7 +129,7 @@ const Login = () => {
             <input
               type={showPassword ? 'text' : 'password'}
               placeholder="Enter Password"
-              autoComplete="off"
+              autoComplete="current-password"
               {...formik.getFieldProps('password')}
               className={clsx('form-control', {
                 'is-invalid': formik.touched.password && formik.errors.password

@@ -26,6 +26,10 @@ function fakeRepo(idField) {
       if (expected && typeof expected === 'object' && Array.isArray(expected._value)) {
         return expected._value.includes(row[key]);
       }
+      // FindOperator LessThan(...)
+      if (expected && typeof expected === 'object' && expected._type === 'lessThan') {
+        return row[key] != null && row[key] < expected._value;
+      }
       return row[key] === expected;
     });
 
@@ -197,5 +201,46 @@ for (const expected of [
   assert.ok(published.includes(expected), `missing event ${expected}`);
 }
 console.log('OK lifecycle events published to the agent desk feed');
+
+/* 10. An agent who never accepts: back to the queue, and not offered it again. */
+{
+  const agents = new AgentsService(fakeRepo('agentId'));
+  const repo = fakeRepo('escalationId');
+  const desk = new EscalationsService(repo, agents, conversationsService, new EscalationEventsService());
+  const away = await agents.create({ name: 'Away', email: 'away@example.com', availabilityStatus: 'available', isActive: true });
+  const waiting = await desk.create({ conversationId: randomUUID(), escalationReason: 'Needs a person' });
+  assert.equal(waiting.status, 'assigned');
+  assert.equal(await desk.requeueUnaccepted(), 0, 'fresh assignments are left alone');
+
+  repo.rows.get(waiting.escalationId).assignedAt = new Date(Date.now() - 10 * 60 * 1000);
+  assert.equal(await desk.requeueUnaccepted(), 1);
+  const back = await desk.getById(waiting.escalationId);
+  assert.equal(back.status, 'queued', 'the only agent timed out, so it waits in the queue');
+  assert.equal(back.assignedAgentId, null);
+  assert.equal((await agents.getById(away.agentId)).activeEscalations, 0, 'capacity released');
+
+  const present = await agents.create({ name: 'Present', email: 'present@example.com', availabilityStatus: 'available', isActive: true });
+  await desk.dispatchQueued();
+  assert.equal((await desk.getById(waiting.escalationId)).assignedAgentId, present.agentId);
+  console.log('OK unaccepted escalation is requeued to another agent');
+
+  /* 11. Caller left while waiting: closed as abandoned, agent freed. */
+  const leaver = randomUUID();
+  const left = await desk.create({ conversationId: leaver, escalationReason: 'Talk to a person' });
+  assert.equal(left.status, 'assigned');
+  assert.equal(
+    await desk.abandonIfUnanswered(leaver, 'gone', { includeAssigned: false }),
+    null,
+    'phone: an assigned call may have been transferred, keep it',
+  );
+  const closed = await desk.abandonIfUnanswered(leaver, 'Caller left');
+  assert.equal(closed.status, 'abandoned');
+  assert.ok(closed.closedAt);
+  const acceptedConversation = randomUUID();
+  const taken = await desk.create({ conversationId: acceptedConversation, escalationReason: 'Talk to a person' });
+  await desk.accept(taken.escalationId);
+  assert.equal(await desk.abandonIfUnanswered(acceptedConversation, 'Caller left'), null, 'accepted work stays open');
+  console.log('OK abandoned escalations are closed when the caller leaves');
+}
 
 console.log('\nAll escalation lifecycle checks passed.');

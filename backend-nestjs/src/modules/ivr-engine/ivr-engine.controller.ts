@@ -5,6 +5,7 @@ import { ApiIntegrationService } from './api-integration.service';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { CacheService } from '../../common/cache.service';
+import { RequirePermissions } from '../auth/auth.decorators';
 
 /**
  * IvrEngineController
@@ -17,6 +18,7 @@ import { CacheService } from '../../common/cache.service';
  * 4. Error logs and monitoring
  */
 @Controller('ivr-engine')
+@RequirePermissions('flows:read')
 export class IvrEngineController {
   private readonly logger = new Logger(IvrEngineController.name);
 
@@ -37,6 +39,7 @@ export class IvrEngineController {
    * Start a new IVR session for a domain.
    * POST /api/ivr-engine/session/start
    */
+  @RequirePermissions('ivr_test:use')
   @Post('session/start')
   async startSession(@Body() body: { domainCode: string; sessionId?: string }): Promise<any> {
     if (!body.domainCode) {
@@ -65,6 +68,7 @@ export class IvrEngineController {
    * Process user input for an active session.
    * POST /api/ivr-engine/session/:sessionId/input
    */
+  @RequirePermissions('ivr_test:use')
   @Post('session/:sessionId/input')
   async processInput(
     @Param('sessionId') sessionId: string,
@@ -93,6 +97,7 @@ export class IvrEngineController {
    * Get the current state of a session.
    * GET /api/ivr-engine/session/:sessionId
    */
+  @RequirePermissions('ivr_test:use')
   @Get('session/:sessionId')
   async getSession(@Param('sessionId') sessionId: string): Promise<any> {
     const session = this.flowExecutor.getSession(sessionId);
@@ -116,6 +121,7 @@ export class IvrEngineController {
    * End a session.
    * POST /api/ivr-engine/session/:sessionId/end
    */
+  @RequirePermissions('ivr_test:use')
   @Post('session/:sessionId/end')
   async endSession(@Param('sessionId') sessionId: string): Promise<any> {
     this.flowExecutor.endSession(sessionId);
@@ -126,6 +132,7 @@ export class IvrEngineController {
    * Get all active sessions (monitoring).
    * GET /api/ivr-engine/sessions/active
    */
+  @RequirePermissions('ivr_test:use')
   @Get('sessions/active')
   async getActiveSessions(): Promise<any> {
     const sessions = this.flowExecutor.getActiveSessions();
@@ -223,6 +230,7 @@ export class IvrEngineController {
    * Create a new flow.
    * POST /api/ivr-engine/flows
    */
+  @RequirePermissions('flows:write')
   @Post('flows')
   async createFlow(@Body() body: {
     domainCode: string;
@@ -254,6 +262,7 @@ export class IvrEngineController {
    * Update a flow.
    * PUT /api/ivr-engine/flows/:flowId
    */
+  @RequirePermissions('flows:write')
   @Put('flows/:flowId')
   async updateFlow(
     @Param('flowId') flowId: string,
@@ -292,6 +301,7 @@ export class IvrEngineController {
    * Add a node to a flow.
    * POST /api/ivr-engine/flows/:flowId/nodes
    */
+  @RequirePermissions('flows:write')
   @Post('flows/:flowId/nodes')
   async createNode(
     @Param('flowId') flowId: string,
@@ -324,6 +334,7 @@ export class IvrEngineController {
    * Update a node.
    * PUT /api/ivr-engine/nodes/:nodeId
    */
+  @RequirePermissions('flows:write')
   @Put('nodes/:nodeId')
   async updateNode(
     @Param('nodeId') nodeId: string,
@@ -364,6 +375,7 @@ export class IvrEngineController {
    * Delete a node.
    * DELETE /api/ivr-engine/nodes/:nodeId
    */
+  @RequirePermissions('flows:delete')
   @Delete('nodes/:nodeId')
   async deleteNode(@Param('nodeId') nodeId: string): Promise<any> {
     await this.dataSource.query(`DELETE FROM IvrNodeActions WHERE NodeId = @0`, [nodeId]);
@@ -380,6 +392,7 @@ export class IvrEngineController {
    * Add an action to a node.
    * POST /api/ivr-engine/nodes/:nodeId/actions
    */
+  @RequirePermissions('flows:write')
   @Post('nodes/:nodeId/actions')
   async createAction(
     @Param('nodeId') nodeId: string,
@@ -446,6 +459,7 @@ export class IvrEngineController {
    * Create an API endpoint.
    * POST /api/ivr-engine/endpoints
    */
+  @RequirePermissions('flows:write')
   @Post('endpoints')
   async createEndpoint(@Body() body: {
     domainCode: string;
@@ -491,6 +505,7 @@ export class IvrEngineController {
    * Update an API endpoint.
    * PUT /api/ivr-engine/endpoints/:endpointId
    */
+  @RequirePermissions('flows:write')
   @Put('endpoints/:endpointId')
   async updateEndpoint(
     @Param('endpointId') endpointId: string,
@@ -551,7 +566,8 @@ export class IvrEngineController {
     @Query('domainCode') domainCode?: string,
     @Query('limit') limit?: string,
   ): Promise<any> {
-    const maxRows = parseInt(limit || '50');
+    // Always an integer 1-500: it is placed in TOP (...), and NaN used to break the query.
+    const maxRows = Math.min(Math.max(parseInt(limit || '50', 10) || 50, 1), 500);
 
     if (domainCode) {
       const domainResult = await this.dataSource.query(
@@ -578,6 +594,7 @@ export class IvrEngineController {
    * Invalidate flow cache (after config changes via UI).
    * POST /api/ivr-engine/cache/invalidate
    */
+  @RequirePermissions('flows:write')
   @Post('cache/invalidate')
   async invalidateCache(@Body() body?: { domainCode?: string }): Promise<any> {
     // The body is optional: a bare POST (no JSON) clears everything.

@@ -18,7 +18,7 @@ const forgotPasswordSchema = Yup.object().shape({
   email: Yup.string()
     .email('Wrong email format')
     .min(3, 'Minimum 3 symbols')
-    .max(50, 'Maximum 50 symbols')
+    .max(180, 'Maximum 180 symbols')
     .required('Email is required')
 });
 
@@ -55,7 +55,7 @@ const ResetPassword = () => {
         if (error instanceof AxiosError && error.response) {
           setStatus(error.response.data.message);
         } else {
-          setStatus('Password reset failed. Please try again.');
+          setStatus(error instanceof Error && error.message ? error.message : 'Password reset failed. Please try again.');
         }
         setHasErrors(true);
         setLoading(false);

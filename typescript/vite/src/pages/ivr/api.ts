@@ -22,6 +22,7 @@ import type {
   ToolDefinition
 } from './types';
 import { cachedFetch, invalidateCachePrefix } from './apiCache';
+import { authFetch } from '@/auth/session';
 
 function resolveApiBase(): string {
   // In development, use the Vite proxy (relative paths) so the app works
@@ -40,7 +41,7 @@ function resolveApiBase(): string {
 const API_BASE = resolveApiBase();
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, init);
+  const response = await authFetch(`${API_BASE}${path}`, init);
   if (!response.ok) {
     // Surface the backend's explanation (e.g. "deploy a chat model") when it sends one.
     let detail = '';
@@ -429,6 +430,10 @@ export async function createPhoneNumber(payload: {
   escalationNumber?: string;
   escalationSkillGroup?: string;
   greetingOverride?: string;
+  emergencyNumber?: string;
+  menuMode?: string;
+  dtmfMenuJson?: string;
+  recordingMode?: string;
   isActive?: boolean;
 }): Promise<PhoneNumberMapping> {
   return fetchJson<PhoneNumberMapping>('/api/telephony/numbers', {
@@ -447,6 +452,10 @@ export async function updatePhoneNumber(
     escalationNumber: string;
     escalationSkillGroup: string;
     greetingOverride: string;
+    emergencyNumber: string;
+    menuMode: string;
+    dtmfMenuJson: string;
+    recordingMode: string;
     isActive: boolean;
   }>
 ): Promise<PhoneNumberMapping> {

@@ -1,10 +1,20 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import type { RealtimeTool } from '../realtime/azure-realtime';
 import { SmsService } from '../notifications/sms.service';
 import { PatientEntity } from './patient.entity';
 import { HospitalService, toDateOnly, toTimeText, upcomingIstDates } from './hospital.service';
+import { AuditService } from '../audit/audit.service';
+import { HMS_ADAPTER, HmsAdapter, HmsError } from './hms/hms.types';
+import { DatabaseHmsAdapter } from './hms/database-hms.adapter';
+import { idempotencyKey } from './hms/http-hms.adapter';
+import { isReady, LabReportAccessService } from './lab-report-access.service';
+import { TelemetryService } from '../../common/telemetry';
+import { normalizeMobile } from '../../common/phone';
+import { RemindersService } from './reminders.service';
+import { referenceOf } from './booking-reference';
+import { maskPhone } from '../../common/masking';
 
 /**
  * Tools the realtime voice assistant calls to actually do hospital work:
@@ -26,11 +36,32 @@ export type ToolCallContext = {
 type ToolSession = ToolCallContext & {
   patient?: { patientId: string; patientCode: string; fullName: string; phoneNumber: string };
   failedVerifications: number;
+  /** Appointment ids already texted in this call, so a repeat does not resend. */
+  smsSentFor: Set<string>;
 };
 
 type ToolResult = Record<string, unknown>;
 
 const MAX_VERIFY_ATTEMPTS = 3;
+
+/** Version of the hospital privacy notice the caller agreed to (PRIVACY_NOTICE_VERSION). */
+function privacyNoticeVersion(): string {
+  return (process.env.PRIVACY_NOTICE_VERSION || 'v1').trim().slice(0, 40);
+}
+
+const PERSONAL_DATA_TOOLS = new Set([
+  'verify_patient',
+  'register_patient',
+  'book_appointment',
+  'send_appointment_sms',
+  'list_my_appointments',
+  'cancel_appointment',
+  'reschedule_appointment',
+  'get_lab_reports',
+  'get_bills',
+  'request_report_otp',
+  'verify_report_otp',
+]);
 
 const TOOLS: RealtimeTool[] = [
   {
@@ -79,12 +110,17 @@ const TOOLS: RealtimeTool[] = [
   {
     type: 'function',
     name: 'register_patient',
-    description: 'Register a new patient when verify_patient says the number is not registered.',
+    description:
+      'Register a new patient when verify_patient says the number is not registered. ' +
+      'First tell the caller, in their language, that the hospital stores their name and number to manage appointments, and get a yes.',
     parameters: {
       type: 'object',
       properties: {
-        full_name: { type: 'string', description: 'Full name in English letters.' },
-        phone_number: { type: 'string', description: 'Mobile number. Omit on a phone call to use the caller ID.' },
+        full_name: { type: 'string', description: "Only the person's name in English letters (no words like 'my name is')." },
+        phone_number: {
+          type: 'string',
+          description: '10-digit mobile number, digits only, exactly as the caller confirmed it. Omit on a phone call to use the caller ID.',
+        },
         date_of_birth: { type: 'string', description: 'YYYY-MM-DD, optional.' },
       },
       required: ['full_name'],
@@ -104,6 +140,18 @@ const TOOLS: RealtimeTool[] = [
         reason: { type: 'string', description: 'Short reason for visit, in English.' },
       },
       required: ['doctor_id', 'date', 'time'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'send_appointment_sms',
+    description:
+      "Text the details of one of the verified patient's appointments to their registered mobile. " +
+      'Call it when you tell the caller about an appointment they already have, or when they ask for the details by SMS.',
+    parameters: {
+      type: 'object',
+      properties: { reference: { type: 'string', description: 'The 6-character booking reference.' } },
+      required: ['reference'],
     },
   },
   {
@@ -139,8 +187,25 @@ const TOOLS: RealtimeTool[] = [
   {
     type: 'function',
     name: 'get_lab_reports',
-    description: 'Lab report status for the verified patient.',
+    description: 'Lab report status (test, ready or not, date) for the verified patient. Never contains or reveals results.',
     parameters: { type: 'object', properties: {} },
+  },
+  {
+    type: 'function',
+    name: 'request_report_otp',
+    description:
+      'Text a 6-digit one-time code to the verified patient\'s registered mobile, as the first step of sending their lab report link. Results are never read aloud.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    type: 'function',
+    name: 'verify_report_otp',
+    description: 'Check the 6-digit code the caller reads out; if correct, a secure lab report link is texted to their registered mobile.',
+    parameters: {
+      type: 'object',
+      properties: { code: { type: 'string', description: 'The 6 digits the caller said, digits only.' } },
+      required: ['code'],
+    },
   },
   {
     type: 'function',
@@ -160,7 +225,18 @@ export class HospitalToolsService {
     private readonly sms: SmsService,
     @InjectRepository(PatientEntity)
     private readonly patients: Repository<PatientEntity>,
-  ) {}
+    @Optional() private readonly audit?: AuditService,
+    @Optional() @Inject(HMS_ADAPTER) hmsAdapter?: HmsAdapter,
+    @Optional() private readonly labAccess?: LabReportAccessService,
+    @Optional() private readonly telemetry?: TelemetryService,
+    @Optional() private readonly notifier?: RemindersService,
+  ) {
+    // Every patient / doctor / appointment fact goes through the HMS adapter
+    // (HMS_PROVIDER); the built-in database is the default provider.
+    this.hms = hmsAdapter ?? new DatabaseHmsAdapter(hospital, patients);
+  }
+
+  private readonly hms: HmsAdapter;
 
   /** Hospital tools apply to healthcare domains only. */
   appliesTo(domain: { domainCode: string; industryType?: string | null }): boolean {
@@ -168,8 +244,15 @@ export class HospitalToolsService {
     return industry === 'healthcare' || industry === 'hospital' || /hospital|clinic/.test(domain.domainCode);
   }
 
+  /** Without an SMS provider the SMS tool is not offered, so the assistant cannot claim it texted anyone. */
   definitions(): RealtimeTool[] {
-    return TOOLS;
+    const smsOk = this.sms.isConfigured;
+    const reportLinks = smsOk && Boolean(this.labAccess?.available);
+    return TOOLS.filter((tool) => {
+      if (tool.name === 'send_appointment_sms') return smsOk;
+      if (tool.name === 'request_report_otp' || tool.name === 'verify_report_otp') return reportLinks;
+      return true;
+    });
   }
 
   handles(name: string): boolean {
@@ -189,13 +272,69 @@ export class HospitalToolsService {
       'Booking flow: find the doctor, offer two or three free slots, verify or register the patient, read back doctor, date and time and get a yes, then book.',
       'Never call book_appointment, cancel_appointment or reschedule_appointment in the same turn as verify_patient or register_patient: after verification, read back the details, stop, and wait for the caller to say yes in their next turn.',
       'Before sharing or changing anything personal, the patient must be verified with verify_patient (or newly registered).',
-      'After booking, tell the caller the 6-character reference, spelled out one character at a time, and whether an SMS was sent.',
-      'Speak times in the caller\'s language in a natural way (e.g. "காலை பத்து மணி" or "ten in the morning").',
+      'When the caller says a mobile number, read it back digit by digit and wait for a yes before using it. If a tool says the number is invalid, ask for it again digit by digit.',
+      'An appointment is booked only when book_appointment returns booked true; if it returns already_booked, tell the caller they are already booked and do not book again.',
+      'After booking, tell the caller the 6-character reference, spelled out one character at a time.',
+      'A follow-up visit with the same doctor on a different date is normal: book it. Only the same doctor on the same date, or two appointments at the same date and time, is a duplicate.',
+      'If book_appointment returns already_booked, or verify_patient shows the caller already has an appointment with the doctor they want on the date they want, do not book again: tell the caller they already have that appointment (doctor, date, time, reference)' +
+        (this.sms.isConfigured ? ', call send_appointment_sms with its reference,' : '') +
+        ' and offer another date or to reschedule it.',
+      'Before cancel_appointment or reschedule_appointment, read back exactly what will change (doctor, old and new date and time) and wait for a clear yes in the caller\'s next turn.',
+      this.sms.isConfigured
+        ? 'Say an SMS was sent only when the tool result has sms_sent true; otherwise say nothing about SMS.'
+        : 'SMS is not available on this line: never say that an SMS or message was or will be sent.',
+      'When the caller asks which doctors are available, call find_doctors and name the departments first, then the doctors of the department they choose.',
+      'When the caller names a body part, illness or doctor type (in whatever language they use), map it to a department and call find_doctors with it right away: heart, BP, chest pain → Cardiology; bones, joints, fracture → Orthopedics; children, baby → Pediatrics; brain, nerves, fits, headache → Neurology; skin → Dermatology; pregnancy, women → Obstetrics & Gynecology; ear, nose, throat → ENT; eyes → Ophthalmology; teeth → Dental; fever, general → General Medicine. Only offer departments that exist.',
+      'Say times the way people say them, in the caller\'s language (for example "ten in the morning", not "10:00").',
+      'Lab reports: tell the caller only which tests are ready. Never read or guess results or values over the phone. ' +
+        (this.labAccess?.available
+          ? 'To send a report, call request_report_otp, ask the caller to read the 6-digit code they receive, then call verify_report_otp; a secure link is texted to them.'
+          : 'Ask them to collect the report at the hospital, or offer a staff member.'),
     ].join(' ');
   }
 
+  /**
+   * Per-call directory context, read once when the call starts:
+   * - `instructions`: the real departments and doctors, so the assistant never
+   *   names one that does not exist (it invented departments without this).
+   * - `vocabulary`: the same names for the speech-to-text model, so they are
+   *   spelled the way the directory has them.
+   */
+  async directoryContext(organizationName: string): Promise<{ instructions: string; vocabulary: string }> {
+    try {
+      const doctors = await this.hms.listDoctors();
+      const byDepartment = new Map<string, string[]>();
+      for (const doctor of doctors) {
+        const department = String(doctor.departmentName);
+        byDepartment.set(department, [...(byDepartment.get(department) || []), String(doctor.doctorName)]);
+      }
+      const departments = [...byDepartment.keys()].sort();
+      if (!departments.length) {
+        return {
+          instructions: 'The doctor directory is empty: tell callers booking is not available yet and offer a staff member.',
+          vocabulary: `${organizationName}.`,
+        };
+      }
+      const listing = departments.map((department) => `${department}: ${byDepartment.get(department)!.join(', ')}`).join('; ');
+      return {
+        instructions:
+          `The hospital has exactly these departments and doctors — ${listing}. ` +
+          'Never mention any other department or doctor. Use find_doctors for doctor_id and details before checking slots.',
+        // Names only. Describing the call ("...in English or Tamil") makes
+        // whisper translate English speech into Tamil — measured, do not add it.
+        vocabulary: [
+          `${organizationName}.`,
+          `Departments: ${departments.join(', ')}.`,
+          `Doctors: ${doctors.slice(0, 40).map((doctor) => String(doctor.doctorName)).join(', ')}.`,
+        ].join(' '),
+      };
+    } catch {
+      return { instructions: 'Use find_doctors for every question about departments or doctors.', vocabulary: `${organizationName}.` };
+    }
+  }
+
   startSession(key: string, context: ToolCallContext): void {
-    this.sessions.set(key, { ...context, failedVerifications: 0 });
+    this.sessions.set(key, { ...context, failedVerifications: 0, smsSentFor: new Set() });
   }
 
   endSession(key: string): void {
@@ -207,41 +346,95 @@ export class HospitalToolsService {
     const session = this.sessions.get(key);
     if (!session) return { ok: false, error: 'No active call session.' };
 
+    const started = Date.now();
     try {
-      switch (name) {
-        case 'find_doctors':
-          return await this.findDoctors(args);
-        case 'get_available_slots':
-          return await this.availableSlots(String(args.doctor_id || ''), args.date);
-        case 'verify_patient':
-          return await this.verifyPatient(session, args);
-        case 'register_patient':
-          return await this.registerPatient(session, args);
-        case 'book_appointment':
-          return await this.book(session, args);
-        case 'list_my_appointments':
-          return await this.myAppointments(session);
-        case 'cancel_appointment':
-          return await this.cancel(session, String(args.reference || ''));
-        case 'reschedule_appointment':
-          return await this.reschedule(session, args);
-        case 'get_lab_reports':
-          return await this.labReports(session);
-        case 'get_bills':
-          return await this.bills(session);
-        default:
-          return { ok: false, error: `Unknown tool ${name}.` };
-      }
+      const result = await this.run(session, name, args);
+      this.auditToolCall(session, name, result);
+      this.telemetry?.metric('tool.duration_ms', Date.now() - started, { tool: name, ok: result.ok !== false });
+      if (name === 'book_appointment') this.telemetry?.event(result.booked ? 'booking.success' : 'booking.not_booked', { reason: result.already_booked ? 'already_booked' : result.ok === false ? 'error' : 'ok' });
+      return result;
     } catch (error: any) {
       this.logger.warn(`Tool ${name} failed: ${error?.message || error}`);
-      return { ok: false, error: error?.message || 'The hospital system could not complete this request.' };
+      this.auditToolCall(session, name, { ok: false, error: 'exception' });
+      this.telemetry?.metric('tool.duration_ms', Date.now() - started, { tool: name, ok: false });
+      this.telemetry?.event('tool.failure', { tool: name, kind: error instanceof HmsError ? error.kind : 'exception' });
+      if (error instanceof HmsError && (error.kind === 'conflict' || error.kind === 'not_found' || error.kind === 'invalid_request')) {
+        return { ok: false, error: error.toToolMessage() };
+      }
+      // system_error lets the call bridge count repeated system failures and hand over.
+      return { ok: false, system_error: true, error: 'The hospital system could not complete this request. Apologise and offer a staff member.' };
+    }
+  }
+
+  /**
+   * Tools that read or change a patient's data are audited with the caller as
+   * actor (masked number) and the patient as resource. Directory lookups are not.
+   */
+  private auditToolCall(session: ToolSession, name: string, result: ToolResult): void {
+    if (!this.audit || !PERSONAL_DATA_TOOLS.has(name)) return;
+    const changes = name === 'register_patient' || name === 'book_appointment' || name === 'cancel_appointment' || name === 'reschedule_appointment';
+    this.audit.record({
+      action: `ivr_tool.${name}`,
+      resourceType: 'patient',
+      resourceId: session.patient?.patientId ?? '-',
+      category: changes ? 'data_change' : 'data_access',
+      outcome: result.ok === false ? (result.needs_verification || result.locked ? 'denied' : 'failure') : 'success',
+      actor: { type: 'caller', id: session.callerPhone ? maskPhone(session.callerPhone) : `conversation:${session.conversationId ?? '-'}` },
+      metadata: {
+        conversationId: session.conversationId,
+        verified: result.verified,
+        reference: result.reference,
+        attemptsLeft: result.attempts_left,
+      },
+    });
+  }
+
+  private async run(session: ToolSession, name: string, args: Record<string, any>): Promise<ToolResult> {
+    switch (name) {
+      case 'find_doctors':
+        return await this.findDoctors(args);
+      case 'get_available_slots':
+        return await this.availableSlots(String(args.doctor_id || ''), args.date);
+      case 'verify_patient':
+        return await this.verifyPatient(session, args);
+      case 'register_patient':
+        return await this.registerPatient(session, args);
+      case 'book_appointment':
+        return await this.book(session, args);
+      case 'list_my_appointments':
+        return await this.myAppointments(session);
+      case 'send_appointment_sms':
+        return await this.textAppointment(session, String(args.reference || ''));
+      case 'cancel_appointment':
+        return await this.cancel(session, String(args.reference || ''));
+      case 'reschedule_appointment':
+        return await this.reschedule(session, args);
+      case 'get_lab_reports':
+        return await this.labReports(session);
+      case 'get_bills':
+        return await this.bills(session);
+      case 'request_report_otp': {
+        const blocked = this.requirePatient(session);
+        if (blocked) return blocked;
+        if (!this.labAccess?.available) return { ok: false, error: 'Secure report links are not available on this line.' };
+        const patient = await this.hms.getPatient(session.patient!.patientId).catch(() => null);
+        return this.labAccess.requestOtp(patient ?? { ...session.patient!, dateOfBirth: null }, session.conversationId);
+      }
+      case 'verify_report_otp': {
+        const blocked = this.requirePatient(session);
+        if (blocked) return blocked;
+        if (!this.labAccess?.available) return { ok: false, error: 'Secure report links are not available on this line.' };
+        return this.labAccess.verifyOtpAndSendLink({ ...session.patient!, dateOfBirth: null }, String(args.code || ''), session.conversationId);
+      }
+      default:
+        return { ok: false, error: `Unknown tool ${name}.` };
     }
   }
 
   /* ───────────────────────────── directory ───────────────────────────── */
 
   private async findDoctors(args: Record<string, any>): Promise<ToolResult> {
-    const doctors = await this.hospital.listDoctors();
+    const doctors = await this.hms.listDoctors();
     const departments = [...new Set(doctors.map((doctor) => String(doctor.departmentName)))].sort();
     const department = String(args.department || '').trim();
     const doctorName = String(args.doctor_name || '').trim();
@@ -272,9 +465,20 @@ export class HospitalToolsService {
     };
   }
 
-  private async availableSlots(doctorId: string, date?: string): Promise<ToolResult> {
-    if (!doctorId) return { ok: false, error: 'doctor_id is required.' };
-    const all = await this.hospital.getDoctorSlots(doctorId);
+  private async availableSlots(doctorRef: string, date?: string): Promise<ToolResult> {
+    if (!doctorRef) return { ok: false, error: 'doctor_id is required.' };
+    // The model sometimes passes a made-up id or the doctor's name instead of
+    // the id from find_doctors; resolve it rather than hitting the database
+    // with an invalid GUID.
+    const doctors = await this.hms.listDoctors();
+    const doctor =
+      doctors.find((item) => String(item.doctorId).toLowerCase() === doctorRef.toLowerCase()) ??
+      (/^[0-9a-f-]{36}$/i.test(doctorRef)
+        ? undefined
+        : doctors.find((item) => namesMatch(doctorRef, String(item.doctorName))));
+    if (!doctor) return { ok: false, error: 'Unknown doctor. Call find_doctors and use its doctor_id.' };
+    const doctorId = String(doctor.doctorId);
+    const all = await this.hms.getDoctorSlots(doctorId);
     const today = upcomingIstDates(1)[0];
     const nowTime = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(11, 16);
 
@@ -287,30 +491,26 @@ export class HospitalToolsService {
       // Skip full slots and slots that already started today.
       .filter((slot) => slot.seats > 0 && (slot.date > today || (slot.date === today && slot.time > nowTime)));
 
+    const who = { doctor_id: doctorId, doctor: String(doctor.doctorName) };
     if (date) {
       const sameDay = open.filter((slot) => slot.date === date);
-      if (sameDay.length) return { ok: true, date, slots: sameDay.map(({ time, seats }) => ({ time, seats })) };
+      if (sameDay.length) return { ok: true, ...who, date, slots: sameDay.map(({ time, seats }) => ({ time, seats })) };
       return {
         ok: true,
+        ...who,
         date,
         slots: [],
         message: 'No free slot that day.',
         next_available: open.slice(0, 4),
       };
     }
-    return { ok: true, next_available: open.slice(0, 6) };
+    return { ok: true, ...who, next_available: open.slice(0, 6) };
   }
 
   /* ───────────────────────────── identity ───────────────────────────── */
 
-  private async findPatientByPhone(phone: string): Promise<PatientEntity | null> {
-    const last10 = phone.replace(/\D/g, '').slice(-10);
-    if (last10.length < 10) return null;
-    return this.patients
-      .createQueryBuilder('patient')
-      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
-      .orderBy('patient.CreatedAt', 'DESC')
-      .getOne();
+  private findPatientByPhone(phone: string) {
+    return this.hms.findPatientByPhone(phone);
   }
 
   private async verifyPatient(session: ToolSession, args: Record<string, any>): Promise<ToolResult> {
@@ -319,8 +519,12 @@ export class HospitalToolsService {
     }
     const phone = String(args.phone_number || session.callerPhone || '').trim();
     if (!phone) return { ok: false, verified: false, error: 'Ask the caller for their registered mobile number.' };
+    const checked = normalizeMobile(phone);
+    if (!checked.ok) {
+      return { ok: false, verified: false, invalid_phone: true, error: `${checked.reason} Ask for the 10-digit mobile number again, digit by digit, and read it back.` };
+    }
 
-    const patient = await this.findPatientByPhone(phone);
+    const patient = await this.findPatientByPhone(checked.e164);
     if (!patient) {
       return { ok: true, verified: false, registered: false, message: 'This number is not registered. Offer to register.' };
     }
@@ -350,23 +554,37 @@ export class HospitalToolsService {
       fullName: patient.fullName,
       phoneNumber: patient.phoneNumber,
     };
-    return { ok: true, verified: true, patient_name: patient.fullName };
+    const upcoming = await this.hms.listUpcomingAppointmentsForPatient(patient.patientId).catch(() => []);
+    return {
+      ok: true,
+      verified: true,
+      patient_name: patient.fullName,
+      // Lets the assistant say "you already have an appointment with …" up front.
+      upcoming_appointments: upcoming.slice(0, 3).map((row: any) => describeAppointment(row)),
+    };
   }
 
   private async registerPatient(session: ToolSession, args: Record<string, any>): Promise<ToolResult> {
     const fullName = String(args.full_name || '').trim();
     const phone = String(args.phone_number || session.callerPhone || '').trim();
     if (fullName.length < 2) return { ok: false, error: 'Ask for the full name.' };
-    if (phone.replace(/\D/g, '').length < 10) return { ok: false, error: 'Ask for a 10-digit mobile number.' };
+    const checked = normalizeMobile(phone);
+    if (!checked.ok) {
+      return { ok: false, invalid_phone: true, error: `${checked.reason} Ask for the 10-digit mobile number again, digit by digit, and read it back.` };
+    }
 
-    if (await this.findPatientByPhone(phone)) {
+    if (await this.findPatientByPhone(checked.e164)) {
       return { ok: false, already_registered: true, error: 'This number is already registered; use verify_patient.' };
     }
 
-    const patient = await this.hospital.createPatient({
+    const patient = await this.hms.createPatient({
       fullName,
-      phoneNumber: phone,
+      phoneNumber: checked.e164,
       dateOfBirth: /^\d{4}-\d{2}-\d{2}$/.test(String(args.date_of_birth || '')) ? args.date_of_birth : undefined,
+      // The assistant reads the privacy notice before registering (see instructions()).
+      consentRecordedAt: new Date(),
+      consentSource: 'ivr_call',
+      privacyNoticeVersion: privacyNoticeVersion(),
     } as any);
     session.patient = {
       patientId: patient.patientId,
@@ -374,7 +592,14 @@ export class HospitalToolsService {
       fullName: patient.fullName,
       phoneNumber: patient.phoneNumber,
     };
-    return { ok: true, registered: true, verified: true, patient_name: patient.fullName };
+    return {
+      ok: true,
+      registered: true,
+      verified: true,
+      patient_name: patient.fullName,
+      // Lets the assistant confirm the number that was saved.
+      mobile_last_digits: checked.last10.slice(-4),
+    };
   }
 
   private requirePatient(session: ToolSession): ToolResult | null {
@@ -390,7 +615,7 @@ export class HospitalToolsService {
     if (blocked) return blocked;
     const patient = session.patient!;
 
-    const doctor = (await this.hospital.listDoctors()).find(
+    const doctor = (await this.hms.listDoctors()).find(
       (item) => String(item.doctorId).toLowerCase() === String(args.doctor_id || '').toLowerCase(),
     );
     if (!doctor) return { ok: false, error: 'Unknown doctor_id; call find_doctors again.' };
@@ -401,7 +626,33 @@ export class HospitalToolsService {
       return { ok: false, error: 'date must be YYYY-MM-DD and time HH:MM.' };
     }
 
-    const appointment = await this.hospital.createAppointment({
+    // Same patient already has this doctor on this date (or another doctor at
+    // this exact date and time): say so, and text the existing booking instead
+    // of creating a duplicate. The same doctor on another date is a normal
+    // follow-up visit and is booked.
+    const existing = await this.hms.findConflictingAppointment(patient.patientId, doctor.doctorId, date, time);
+    if (existing) {
+      const details = describeAppointment(existing);
+      const sms = await this.textOnce(
+        session,
+        existing.appointmentId,
+        `${session.organizationName}: you already have an appointment with ${details.doctor} (${details.department}) on ` +
+          `${details.date} at ${details.time}. Ref ${details.reference}. To change it, call us.`,
+      );
+      return {
+        ok: false,
+        already_booked: true,
+        same_doctor: Boolean(existing.sameDoctor),
+        existing: details,
+        sms,
+        sms_sent: sms === 'sent' || sms === 'already_sent',
+        message: existing.sameDoctor
+          ? 'The patient already has an appointment with this doctor on this date. Tell them the existing booking; offer a different date or to reschedule it.'
+          : 'The patient already has another appointment at this date and time. Offer a different time.',
+      };
+    }
+
+    const appointment = await this.hms.createAppointment({
       patientId: patient.patientId,
       doctorId: doctor.doctorId,
       departmentId: doctor.departmentId,
@@ -409,13 +660,17 @@ export class HospitalToolsService {
       appointmentTime: time,
       reasonForVisit: args.reason ? String(args.reason).slice(0, 250) : undefined,
       conversationId: session.conversationId,
-    } as any);
+      // Same call, patient, doctor and slot = the same booking, even if the model repeats the call.
+      idempotencyKey: idempotencyKey(session.conversationId, patient.patientId, doctor.doctorId, date, time),
+    });
 
     const reference = referenceOf(appointment.appointmentCode);
-    const sms = await this.sms.send(
-      patient.phoneNumber,
+    const sms = await this.textOnce(
+      session,
+      appointment.appointmentId,
       `${session.organizationName}: appointment confirmed with ${doctor.doctorName} (${doctor.departmentName}) on ` +
         `${date} at ${time}. Ref ${reference}. To cancel or change, call us.`,
+      `booking_confirmation:${String(appointment.appointmentId).toLowerCase()}`,
     );
 
     return {
@@ -426,47 +681,107 @@ export class HospitalToolsService {
       department: doctor.departmentName,
       date,
       time,
-      sms: sms.status,
+      sms,
+      sms_sent: sms === 'sent' || sms === 'already_sent',
     };
+  }
+
+  /**
+   * Text the verified patient once per appointment per call; returns the SMS
+   * status. With the notifier the message is logged (Reminders page) with its
+   * delivery status, and `once` makes it at-most-once across calls too
+   * (used for the booking confirmation).
+   */
+  private async textOnce(session: ToolSession, appointmentId: string, body: string, once?: string): Promise<string> {
+    const key = String(appointmentId).toLowerCase();
+    if (session.smsSentFor.has(key)) return 'already_sent';
+    if (this.notifier) {
+      const status = await this.notifier.sendTracked({
+        type: 'appointment_details',
+        dedupeKey: once ?? `appointment_details:${key}:${session.conversationId ?? Date.now()}`,
+        to: session.patient!.phoneNumber,
+        body,
+        patientId: session.patient!.patientId,
+        appointmentId,
+      });
+      if (status === 'sent' || status === 'already_sent') session.smsSentFor.add(key);
+      return status;
+    }
+    const result = await this.sms.send(session.patient!.phoneNumber, body, { templateKey: 'appointment_details' });
+    if (result.status === 'sent') session.smsSentFor.add(key);
+    if (result.status !== 'sent') {
+      this.logger.log(`SMS to patient not sent (${result.status}): ${'reason' in result ? result.reason : 'error' in result ? result.error : ''}`);
+    }
+    return result.status;
   }
 
   private async myAppointments(session: ToolSession): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const rows = await this.hospital.listUpcomingAppointmentsForPatient(session.patient!.patientId);
+    const rows = await this.hms.listUpcomingAppointmentsForPatient(session.patient!.patientId);
     return {
       ok: true,
-      appointments: rows.slice(0, 5).map((row) => ({
-        reference: referenceOf(row.appointmentCode),
-        doctor: row.doctorName,
-        department: row.departmentName,
-        date: toDateOnly(row.appointmentDate),
-        time: toTimeText(row.appointmentTime).slice(0, 5),
-        status: row.appointmentStatus,
-      })),
+      appointments: rows.slice(0, 5).map((row) => ({ ...describeAppointment(row), status: row.appointmentStatus })),
     };
+  }
+
+  private async textAppointment(session: ToolSession, reference: string): Promise<ToolResult> {
+    const blocked = this.requirePatient(session);
+    if (blocked) return blocked;
+    const appointment = await this.hms.findPatientAppointmentByReference(session.patient!.patientId, reference);
+    if (!appointment) return { ok: false, error: 'No appointment with that reference for this patient.' };
+    const details = describeAppointment(await this.hms.getAppointment(appointment.appointmentId));
+    const sms = await this.textOnce(
+      session,
+      appointment.appointmentId,
+      `${session.organizationName}: your appointment with ${details.doctor} (${details.department}) is on ` +
+        `${details.date} at ${details.time}. Ref ${details.reference}. To change it, call us.`,
+    );
+    return { ok: true, reference: details.reference, sms, sms_sent: sms === 'sent' || sms === 'already_sent' };
   }
 
   private async cancel(session: ToolSession, reference: string): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const appointment = await this.hospital.findPatientAppointmentByReference(session.patient!.patientId, reference);
+    const appointment = await this.hms.findPatientAppointmentByReference(session.patient!.patientId, reference);
     if (!appointment) return { ok: false, error: 'No appointment with that reference for this patient.' };
-    await this.hospital.cancelAppointment(appointment.appointmentId);
+    await this.hms.cancelAppointment(appointment.appointmentId);
     return { ok: true, cancelled: true, reference: referenceOf(appointment.appointmentCode) };
   }
 
   private async reschedule(session: ToolSession, args: Record<string, any>): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const appointment = await this.hospital.findPatientAppointmentByReference(
+    const appointment = await this.hms.findPatientAppointmentByReference(
       session.patient!.patientId,
       String(args.reference || ''),
     );
     if (!appointment) return { ok: false, error: 'No appointment with that reference for this patient.' };
-    const updated = await this.hospital.rescheduleAppointment(appointment.appointmentId, {
-      appointmentDate: String(args.date || ''),
-      appointmentTime: String(args.time || '').slice(0, 5),
+    const date = String(args.date || '');
+    const time = String(args.time || '').slice(0, 5);
+    if (appointment.doctorId) {
+      const clash = await this.hms.findConflictingAppointment(
+        session.patient!.patientId,
+        appointment.doctorId,
+        date,
+        time,
+        appointment.appointmentId,
+      );
+      if (clash) {
+        return {
+          ok: false,
+          already_booked: true,
+          same_doctor: Boolean(clash.sameDoctor),
+          existing: describeAppointment(clash),
+          message: clash.sameDoctor
+            ? 'The patient already has an appointment with this doctor on that date. Do not move this one there; offer another date.'
+            : 'The patient already has another appointment at that date and time. Offer a different time.',
+        };
+      }
+    }
+    const updated = await this.hms.rescheduleAppointment(appointment.appointmentId, {
+      appointmentDate: date,
+      appointmentTime: time,
     });
     return {
       ok: true,
@@ -482,22 +797,29 @@ export class HospitalToolsService {
   private async labReports(session: ToolSession): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const reports = await this.hospital.getLabReports(session.patient!.patientCode);
+    const reports = await this.hms.getLabReports(session.patient!.patientCode);
+    // Results are never given to the voice model: only test, status and date.
+    const ready = reports.some((report) => isReady(report.reportStatus));
     return {
       ok: true,
       reports: reports.slice(0, 5).map((report) => ({
         test: report.testName,
         status: report.reportStatus,
-        summary: report.resultSummary,
-        date: report.reportDate ? toDateOnly(report.reportDate) : null,
+        report_ready: isReady(report.reportStatus),
+        date: report.reportDate ? toDateOnly(report.reportDate as any) : null,
       })),
+      message: ready
+        ? this.labAccess?.available
+          ? 'Never read results over the phone. Offer to text a secure link: call request_report_otp.'
+          : 'Never read results over the phone. Ask the caller to collect the report at the hospital or offer a staff member.'
+        : 'Tell the caller the status only.',
     };
   }
 
   private async bills(session: ToolSession): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const bills = await this.hospital.getBilling(session.patient!.patientCode);
+    const bills = await this.hms.getBilling(session.patient!.patientCode);
     return {
       ok: true,
       bills: bills.slice(0, 5).map((bill) => ({
@@ -514,10 +836,18 @@ export class HospitalToolsService {
 
 /* ───────────────────────────── matching helpers ───────────────────────────── */
 
-/** Short, speakable booking reference: last 6 characters of the appointment code. */
-export function referenceOf(appointmentCode: string): string {
-  return String(appointmentCode || '').replace(/[^a-z0-9]/gi, '').slice(-6).toUpperCase();
+/** What the assistant (and the SMS) says about one appointment row. */
+function describeAppointment(row: any): { reference: string; doctor: string; department: string; date: string; time: string } {
+  return {
+    reference: referenceOf(row.appointmentCode),
+    doctor: String(row.doctorName ?? ''),
+    department: String(row.departmentName ?? ''),
+    date: toDateOnly(row.appointmentDate),
+    time: toTimeText(row.appointmentTime).slice(0, 5),
+  };
 }
+
+export { referenceOf } from './booking-reference';
 
 function words(value: string): string[] {
   return value

@@ -6,6 +6,13 @@ import { DomainRulesService } from '../domain-rules/domain-rules.service';
 import { DomainService } from '../domains/domain.service';
 import { PromptTemplatesService } from '../prompt-templates/prompt-templates.service';
 import { buildGreetingInstruction, buildLanguageInstructions, parseLanguages } from './language-policy';
+import { maskSensitiveText } from '../../common/masking';
+
+/** TRANSCRIPT_MASKING=false stores transcripts verbatim (not recommended). */
+function maskTranscript(text: string): { text: string; masked: boolean } {
+  const enabled = (process.env.TRANSCRIPT_MASKING || 'true').trim().toLowerCase() !== 'false';
+  return enabled ? maskSensitiveText(text) : { text, masked: false };
+}
 
 type ActiveSession = {
   clientId: string;
@@ -70,6 +77,9 @@ export class RealtimeService {
       'Speak clearly, politely, and briefly.',
       'Keep most replies within one or two short sentences.',
       'Ask one question at a time.',
+      // Barge-in: the reply is cut where the caller stopped hearing it.
+      'The caller can interrupt you at any time. When they do, stop and answer what they just said, naturally, without repeating what you were saying.',
+      'If the interruption was only a short acknowledgement such as "okay", "hmm" or "yes" (in any language), continue briefly from where you stopped.',
       buildLanguageInstructions(input.defaultLanguage, input.supportedLanguages),
       intentsLine,
       rulesLine,
@@ -177,6 +187,8 @@ export class RealtimeService {
     /** First spoken turn, already in the domain's greeting language(s). */
     greetingInstruction: string;
     supportedLanguages: string[];
+    /** Domain default language (the reply language starts in English when the line supports it). */
+    defaultLanguage: string;
     domainCode: string;
     industryType: string;
   }> {
@@ -220,6 +232,7 @@ export class RealtimeService {
       instructions: config.instructions,
       greetingInstruction: config.greetingInstruction,
       supportedLanguages: config.supportedLanguages,
+      defaultLanguage: domain.defaultLanguage,
       domainCode: domain.domainCode,
       industryType: domain.industryType,
     };
@@ -240,13 +253,17 @@ export class RealtimeService {
       return;
     }
 
+    // Stored transcripts are masked: the model already heard the audio, and
+    // staff rarely need a caller's full number or date of birth in a log.
+    const stored = maskTranscript(text.trim());
     await this.conversationsService.addMessage({
       conversationId: session.conversationId,
       speakerType: 'customer',
       messageType: 'text',
-      messageText: text.trim(),
+      messageText: stored.text,
       sequenceNo: session.nextSequenceNo++,
-    });
+      isMasked: stored.masked,
+    } as any);
   }
 
   /** The conversation row backing a live client session, if any. */
@@ -260,12 +277,16 @@ export class RealtimeService {
       return;
     }
 
+    // Stored transcripts are masked: the model already heard the audio, and
+    // staff rarely need a caller's full number or date of birth in a log.
+    const stored = maskTranscript(text.trim());
     await this.conversationsService.addMessage({
       conversationId: session.conversationId,
       speakerType: 'assistant',
       messageType: 'text',
-      messageText: text.trim(),
+      messageText: stored.text,
       sequenceNo: session.nextSequenceNo++,
-    });
+      isMasked: stored.masked,
+    } as any);
   }
 }

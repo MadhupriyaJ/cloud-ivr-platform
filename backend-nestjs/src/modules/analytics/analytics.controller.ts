@@ -1,7 +1,9 @@
 import { Controller, Get } from '@nestjs/common';
 import { AnalyticsService } from './analytics.service';
+import { Public, RequirePermissions } from '../auth/auth.decorators';
 
 @Controller('analytics')
+@RequirePermissions('dashboard:read')
 export class AnalyticsController {
   constructor(private readonly service: AnalyticsService) {}
 
@@ -20,6 +22,7 @@ export class AnalyticsController {
     return { items: await this.service.getDomainDistribution() };
   }
 
+  @Public()
   @Get('health')
   async health() {
     return this.service.getHealth();

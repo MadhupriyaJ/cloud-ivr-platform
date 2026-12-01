@@ -724,7 +724,7 @@ const DomainDetailPage = () => {
             <button className="btn btn-light" onClick={() => navigate('/ivr/conversations')}>
               Conversations
             </button>
-            <button className="btn btn-light" onClick={() => navigate('/ivr/escalations')}>
+            <button className="btn btn-light" onClick={() => navigate('/ivr/escalation-console')}>
               Escalations
             </button>
           </div>

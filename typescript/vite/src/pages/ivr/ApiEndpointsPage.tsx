@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { authFetch } from '@/auth/session';
 import { Container, KeenIcon } from '@/components';
 import {
   fetchApiEndpoints,
@@ -129,7 +130,9 @@ export const ApiEndpointsPage = () => {
     setTestResult(null);
     try {
       const url = ep.BaseUrl + (ep.Path || '');
-      const res = await fetch(url, {
+      // Same-origin endpoints (e.g. /api/mock/...) need the staff token; never send it to other hosts.
+      const sameOrigin = url.startsWith('/') && !url.startsWith('//');
+      const res = await (sameOrigin ? authFetch : fetch)(url, {
         method: ep.HttpMethod,
         headers: { 'Content-Type': 'application/json' },
         body: ep.HttpMethod !== 'GET' ? JSON.stringify({}) : undefined,

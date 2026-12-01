@@ -1,4 +1,6 @@
-import { Controller, Post, Get, Body, Param, Query, Logger } from '@nestjs/common';
+import { Controller, Post, Get, Body, Param, Query, Logger, UseGuards } from '@nestjs/common';
+import { Public } from '../auth/auth.decorators';
+import { MockAccessGuard } from './mock-access.guard';
 
 /**
  * Mock API Controller
@@ -10,6 +12,9 @@ import { Controller, Post, Get, Body, Param, Query, Logger } from '@nestjs/commo
  * All endpoints follow the pattern: POST /api/mock/{domain}/{action}
  */
 @Controller('mock')
+// Staff JWT is not required here: MockAccessGuard decides (loopback / flows:write / off in production).
+@Public()
+@UseGuards(MockAccessGuard)
 export class MockApiController {
   private readonly logger = new Logger(MockApiController.name);
 

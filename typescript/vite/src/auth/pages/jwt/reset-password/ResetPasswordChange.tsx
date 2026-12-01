@@ -10,7 +10,8 @@ import { AxiosError } from 'axios';
 
 const passwordSchema = Yup.object().shape({
   newPassword: Yup.string()
-    .min(6, 'Password must be at least 6 characters')
+    .min(12, 'Password must be at least 12 characters')
+    .max(128, 'Password must be at most 128 characters')
     .required('New password is required'),
   confirmPassword: Yup.string()
     .oneOf([Yup.ref('newPassword')], 'Passwords must match')
@@ -37,11 +38,11 @@ const ResetPasswordChange = () => {
       setHasErrors(undefined);
 
       const token = new URLSearchParams(window.location.search).get('token');
-      const email = new URLSearchParams(window.location.search).get('email');
+      const email = new URLSearchParams(window.location.search).get('email') || '';
 
-      if (!token || !email) {
+      if (!token) {
         setHasErrors(true);
-        setStatus('Token and email properties are required');
+        setStatus('This reset link is incomplete. Ask an administrator for a new one.');
         setLoading(false);
         setSubmitting(false);
         return;
@@ -59,7 +60,7 @@ const ResetPasswordChange = () => {
         if (error instanceof AxiosError && error.response) {
           setStatus(error.response.data.message);
         } else {
-          setStatus('Password reset failed. Please try again.');
+          setStatus(error instanceof Error && error.message ? error.message : 'Password reset failed. Please try again.');
         }
         setHasErrors(true);
       } finally {

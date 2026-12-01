@@ -1,4 +1,5 @@
 import { BadRequestException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { doctorNameKey, sameDoctorName } from '../../common/phone';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
@@ -102,7 +103,9 @@ export function normalizeDoctors(raw: unknown): ImportedDoctor[] {
     // A real name has letters and at most a handful of words.
     if (!bare || !/[a-z]/i.test(bare) || bare.split(' ').length > 6) continue;
 
-    const key = bare.toLowerCase().replace(/[^a-z]/g, '');
+    // "Dr. K.S. Anand" and "Dr. Anand K. S." are one doctor.
+    const nameKey = doctorNameKey(bare);
+    const key = `${nameKey.words}|${nameKey.initials}`;
     if (seen.has(key)) continue;
     seen.add(key);
 
@@ -214,6 +217,8 @@ export class DoctorImportService {
     doctorsUpdated: number;
     doctorsDeactivated: number;
     upcomingAppointmentsAffected: number;
+    /** Same name in another department (initials missing on one side): created, but worth a look. */
+    possibleDuplicates: Array<{ imported: string; department: string; existing: string; existingDepartmentId: string }>;
   }> {
     const doctors = normalizeDoctors(input.doctors);
     if (doctors.length === 0) throw new BadRequestException('No valid doctors to import.');
@@ -229,7 +234,14 @@ export class DoctorImportService {
       (await this.departments.find({ where: { domainId: domain.domainId } })).map((item) => [item.departmentCode, item]),
     );
     const existingDoctors = await this.doctors.find({ where: { domainId: domain.domainId } });
-    const doctorByName = new Map(existingDoctors.map((item) => [item.doctorName.toLowerCase(), item]));
+    // Matching ignores "Dr.", dots, initials order and spacing: an import never
+    // creates a second row for a doctor already listed.
+    const known = [...existingDoctors];
+    const findExisting = (name: string, departmentId: string) =>
+      known.find((item) => sameDoctorName(item.doctorName, name) === 'same') ??
+      known.find((item) => sameDoctorName(item.doctorName, name) === 'compatible' && item.departmentId === departmentId) ??
+      null;
+    const possibleDuplicates: Array<{ imported: string; department: string; existing: string; existingDepartmentId: string }> = [];
     const importedIds = new Set<string>();
 
     for (const entry of doctors) {
@@ -246,7 +258,7 @@ export class DoctorImportService {
         await this.departments.save(department);
       }
 
-      const existing = doctorByName.get(entry.name.toLowerCase());
+      const existing = findExisting(entry.name, department.departmentId);
       if (existing) {
         Object.assign(existing, {
           departmentId: department.departmentId,
@@ -271,7 +283,11 @@ export class DoctorImportService {
             isActive: true,
           }),
         );
-        doctorByName.set(entry.name.toLowerCase(), created);
+        const lookalike = known.find((item) => sameDoctorName(item.doctorName, entry.name) === 'compatible');
+        if (lookalike) {
+          possibleDuplicates.push({ imported: entry.name, department: entry.department, existing: lookalike.doctorName, existingDepartmentId: lookalike.departmentId });
+        }
+        known.push(created);
         importedIds.add(created.doctorId.toLowerCase());
         doctorsCreated += 1;
       }
@@ -327,6 +343,6 @@ export class DoctorImportService {
     // Open the standard OPD slots for the new doctors right away.
     await this.hospital.listAvailableDoctors();
 
-    return { departmentsCreated, doctorsCreated, doctorsUpdated, doctorsDeactivated, upcomingAppointmentsAffected };
+    return { departmentsCreated, doctorsCreated, doctorsUpdated, doctorsDeactivated, upcomingAppointmentsAffected, possibleDuplicates };
   }
 }

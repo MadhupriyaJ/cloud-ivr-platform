@@ -1,95 +1,43 @@
 import { type TMenuConfig } from '@/components/menu';
-import { N8N_IVR_BUILDER_ENABLED, N8N_IVR_BUILDER_PATH, N8N_IVR_BUILDER_TITLE } from '@/config/ivr-builder.config';
 
+/*
+ * Simple menu for the AI voice IVR. Pages that the realtime IVR does not use
+ * (Telephony numbers, the old Escalations list, the Flow Engine, the n8n
+ * builder and "New Domain") are hidden here only — their routes still work
+ * if opened directly, so nothing is deleted.
+ */
 export const MENU_SIDEBAR: TMenuConfig = [
   {
-    title: 'Common IVR',
+    title: 'Hospital IVR',
     icon: 'phone',
     children: [
-      {
-        title: 'Overview',
-        path: '/ivr/overview'
-      },
-      {
-        title: 'Domains',
-        path: '/domains'
-      },
-      {
-        title: 'Intents & Rules',
-        path: '/ivr/intents-rules'
-      },
-      {
-        title: 'Prompts & Tools',
-        path: '/ivr/prompts-tools'
-      },
-      {
-        title: 'Conversations',
-        path: '/ivr/conversations'
-      },
-      {
-        title: 'Escalations',
-        path: '/ivr/escalations'
-      },
-      {
-        title: 'Escalation Console',
-        path: '/ivr/escalation-console'
-      },
-      {
-        title: 'Telephony',
-        path: '/ivr/telephony'
-      },
-      {
-        title: 'Agents',
-        path: '/ivr/agents'
-      },
-      {
-        title: 'IVR Test (Last)',
-        path: '/ivr/test'
-      },
-      {
-        title: 'New Domain',
-        path: '/domains/new'
-      },
-      ...(N8N_IVR_BUILDER_ENABLED
-        ? [
-            {
-              title: N8N_IVR_BUILDER_TITLE,
-              path: N8N_IVR_BUILDER_PATH
-            }
-          ]
-        : [])
+      { title: 'Overview', path: '/ivr/overview' },
+      { title: 'IVR Test', path: '/ivr/test' },
+      { title: 'Hospital Workspace', path: '/ivr/hospital' },
+      { title: 'Conversations', path: '/ivr/conversations' },
+      { title: 'Escalation Console', path: '/ivr/escalation-console' },
+      { title: 'Call Recordings', path: '/ivr/recordings' },
+      { title: 'Reminders', path: '/ivr/notifications' },
+      { title: 'Agents', path: '/ivr/agents' }
     ]
   },
   {
-    title: 'IVR Flow Engine',
+    title: 'Settings',
     icon: 'setting',
     children: [
-      {
-        title: 'IVR Flows',
-        path: '/ivr/flows'
-      },
-      {
-        title: 'API Endpoints',
-        path: '/ivr/api-endpoints'
-      },
-      {
-        title: 'Flow Simulator',
-        path: '/ivr/simulator'
-      },
-      {
-        title: 'Sessions & Logs',
-        path: '/ivr/sessions'
-      }
+      { title: 'Domains', path: '/domains' },
+      { title: 'Intents & Rules', path: '/ivr/intents-rules' },
+      { title: 'Prompts & Tools', path: '/ivr/prompts-tools' }
     ]
   },
   {
-    title: 'Domain Workspaces',
-    icon: 'component',
+    title: 'Administration',
+    icon: 'shield-tick',
     children: [
-      {
-        title: 'Hospital Workspace',
-        path: '/ivr/hospital'
-      }
+      { title: 'Users & Roles', path: '/ivr/users' },
+      { title: 'Audit Log', path: '/ivr/audit-log' },
+      { title: 'Data Protection', path: '/ivr/data-protection' },
+      { title: 'My Account', path: '/account' }
     ]
   }
 ];
@@ -97,8 +45,36 @@ export const MENU_SIDEBAR: TMenuConfig = [
 /** Quick links shown in the top header bar. */
 export const MENU_MEGA: TMenuConfig = [
   { title: 'Overview', path: '/ivr/overview' },
-  { title: 'Domains', path: '/domains' },
-  { title: 'Escalation Console', path: '/ivr/escalation-console' },
-  { title: 'Telephony', path: '/ivr/telephony' },
-  { title: 'Simulator', path: '/ivr/simulator' }
+  { title: 'IVR Test', path: '/ivr/test' },
+  { title: 'Hospital Workspace', path: '/ivr/hospital' },
+  { title: 'Escalation Console', path: '/ivr/escalation-console' }
 ];
+
+/** Permission needed to see each menu entry; mirrors the route guards and the backend. */
+export const MENU_PERMISSIONS: Record<string, string[]> = {
+  '/ivr/overview': ['dashboard:read'],
+  '/ivr/test': ['ivr_test:use'],
+  '/ivr/hospital': ['doctors:read'],
+  '/ivr/conversations': ['conversations:read'],
+  '/ivr/escalation-console': ['escalations:read'],
+  '/ivr/agents': ['agents:read'],
+  '/domains': ['ivr_config:read'],
+  '/ivr/intents-rules': ['ivr_config:read'],
+  '/ivr/prompts-tools': ['ivr_config:read'],
+  '/ivr/users': ['users:read'],
+  '/ivr/audit-log': ['audit:read'],
+  '/ivr/recordings': ['recordings:read'],
+  '/ivr/notifications': ['notifications:read'],
+  '/ivr/data-protection': ['data_protection:manage']
+};
+
+/** The menu with entries the user cannot open removed (and groups left empty dropped). */
+export function menuForPermissions(menu: TMenuConfig, has: (...permissions: string[]) => boolean): TMenuConfig {
+  return menu
+    .map((item) => {
+      if (item.children) return { ...item, children: menuForPermissions(item.children, has) };
+      const required = item.path ? MENU_PERMISSIONS[item.path] : undefined;
+      return !required || has(...required) ? item : null;
+    })
+    .filter((item): item is NonNullable<typeof item> => Boolean(item) && (!item!.children || item!.children.length > 0));
+}

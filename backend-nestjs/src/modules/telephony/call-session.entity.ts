@@ -45,4 +45,33 @@ export class CallSessionEntity {
 
   @Column({ name: 'HangupCause', type: 'nvarchar', length: 80, nullable: true })
   hangupCause!: string | null;
+
+  /** Emergency detected on this call (008). */
+  @Column({ name: 'IsEmergency', type: 'bit', default: false })
+  isEmergency!: boolean;
+
+  @Column({ name: 'EmergencyRoutedAt', type: 'datetime2', nullable: true })
+  emergencyRoutedAt!: Date | null;
+
+  /** Why the call left the AI without a normal escalation (ai_connect_timeout, ai_disconnected, …). */
+  @Column({ name: 'FallbackReason', type: 'nvarchar', length: 80, nullable: true })
+  fallbackReason!: string | null;
+
+  @Column({ name: 'FallbackAt', type: 'datetime2', nullable: true })
+  fallbackAt!: Date | null;
+
+  /** granted | declined | no_response (009). */
+  @Column({ name: 'RecordingConsent', type: 'nvarchar', length: 20, nullable: true })
+  recordingConsent!: string | null;
+
+  @Column({ name: 'RecordingConsentAt', type: 'datetime2', nullable: true })
+  recordingConsentAt!: Date | null;
+
+  /** dtmf | speech | timeout */
+  @Column({ name: 'RecordingConsentMethod', type: 'nvarchar', length: 20, nullable: true })
+  recordingConsentMethod!: string | null;
+
+  /** Keypad option chosen (Phase 4). */
+  @Column({ name: 'MenuSelection', type: 'nvarchar', length: 20, nullable: true })
+  menuSelection!: string | null;
 }

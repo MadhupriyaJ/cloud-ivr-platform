@@ -29,6 +29,20 @@ export class PatientEntity {
   @Column({ name: 'EmergencyContact', type: 'nvarchar', length: 120, nullable: true })
   emergencyContact!: string | null;
 
+  /** DPDP consent metadata (007_audit_data_protection.sql). */
+  @Column({ name: 'ConsentRecordedAt', type: 'datetime2', nullable: true })
+  consentRecordedAt!: Date | null;
+
+  /** ivr_call | front_desk | web */
+  @Column({ name: 'ConsentSource', type: 'nvarchar', length: 40, nullable: true })
+  consentSource!: string | null;
+
+  @Column({ name: 'PrivacyNoticeVersion', type: 'nvarchar', length: 40, nullable: true })
+  privacyNoticeVersion!: string | null;
+
+  @Column({ name: 'ErasureRequestedAt', type: 'datetime2', nullable: true })
+  erasureRequestedAt!: Date | null;
+
   @CreateDateColumn({ name: 'CreatedAt', type: 'datetime2' })
   createdAt!: Date;
 

@@ -103,4 +103,89 @@ console.log('OK DATE/TIME column normalisation');
 }
 console.log('OK realtime tool runner sequencing');
 
+// Same patient + same doctor on the same date: no duplicate booking, the existing one is
+// read back and texted once per call; a new booking is texted too.
+{
+  const texts = [];
+  let created = 0;
+  const existing = {
+    appointmentId: 'APPT-1',
+    appointmentCode: 'APT-20261126100000-QW12ER',
+    doctorName: 'Dr. Meena',
+    departmentName: 'Cardiology',
+    appointmentDate: '2026-11-26',
+    appointmentTime: '10:00:00',
+    sameDoctor: true,
+  };
+  let conflict = existing;
+  const hospital = {
+    listDoctors: async () => [{ doctorId: 'DOC-1', doctorName: 'Dr. Meena', departmentId: 'DEP-1', departmentName: 'Cardiology' }],
+    findConflictingAppointment: async () => conflict,
+    createAppointment: async () => {
+      created += 1;
+      return { appointmentId: 'APPT-2', appointmentCode: 'APT-20261127110000-ZX34CV' };
+    },
+  };
+  const sms = { send: async (to, body) => (texts.push({ to, body }), { status: 'sent', sid: 'SM1', to }) };
+  const service = new tools.HospitalToolsService(hospital, sms, {});
+  service.startSession('call-1', { organizationName: 'City Hospital' });
+  service.sessions.get('call-1').patient = { patientId: 'P1', patientCode: 'PAT1', fullName: 'Lakshmi', phoneNumber: '9876543211' };
+
+  const args = { doctor_id: 'DOC-1', date: '2026-11-26', time: '09:30' };
+  const first = await service.execute('call-1', 'book_appointment', args);
+  assert.equal(first.already_booked, true);
+  assert.equal(first.same_doctor, true);
+  assert.deepEqual(first.existing, { reference: 'QW12ER', doctor: 'Dr. Meena', department: 'Cardiology', date: '2026-11-26', time: '10:00' });
+  assert.equal(first.sms, 'sent');
+  assert.equal(created, 0, 'no duplicate appointment');
+  assert.match(texts[0].body, /already have an appointment with Dr\. Meena .* 2026-11-26 at 10:00\. Ref QW12ER/);
+  const again = await service.execute('call-1', 'book_appointment', args);
+  assert.equal(again.sms, 'already_sent', 'asking twice does not text twice');
+  assert.equal(texts.length, 1);
+
+  conflict = null;
+  const booked = await service.execute('call-1', 'book_appointment', args);
+  assert.equal(booked.booked, true);
+  assert.equal(booked.reference, 'ZX34CV');
+  assert.equal(booked.sms, 'sent');
+  assert.match(texts[1].body, /appointment confirmed with Dr\. Meena/);
+
+  const unverified = new tools.HospitalToolsService(hospital, sms, {});
+  unverified.startSession('call-2', { organizationName: 'City Hospital' });
+  assert.equal((await unverified.execute('call-2', 'book_appointment', args)).needs_verification, true);
+}
+console.log('OK already-booked detection and booking SMS');
+
+// No SMS provider: the SMS tool is not offered and the assistant is told not to claim a text.
+{
+  const hospital = { listDoctors: async () => [] };
+  const off = new tools.HospitalToolsService(hospital, { isConfigured: false }, {});
+  const on = new tools.HospitalToolsService(hospital, { isConfigured: true }, {});
+  assert.ok(!off.definitions().some((tool) => tool.name === 'send_appointment_sms'));
+  assert.ok(on.definitions().some((tool) => tool.name === 'send_appointment_sms'));
+  assert.match(off.instructions(), /never say that an SMS or message was or will be sent/);
+  assert.match(on.instructions(), /sms_sent true/);
+}
+console.log('OK SMS tool only offered when SMS is configured');
+
+// Slots: a doctor name or bad id from the model is resolved, never sent to SQL as a GUID.
+{
+  const queried = [];
+  const doctorId = '18C82E44-11AD-492D-BE38-7A06714855AF';
+  const hospital = {
+    listDoctors: async () => [{ doctorId, doctorName: 'Dr. Anita Shah', departmentName: 'Cardiology' }],
+    getDoctorSlots: async (id) => (queried.push(id), [{ scheduleDate: '2099-01-01', startTime: '09:00:00', availableSlots: 3 }]),
+  };
+  const service = new tools.HospitalToolsService(hospital, { isConfigured: false }, {});
+  service.startSession('s', { organizationName: 'X' });
+  const byName = await service.execute('s', 'get_available_slots', { doctor_id: 'Anita Shah' });
+  assert.equal(byName.doctor_id, doctorId);
+  assert.deepEqual(byName.next_available, [{ date: '2099-01-01', time: '09:00', seats: 3 }]);
+  const bad = await service.execute('s', 'get_available_slots', { doctor_id: '00000000-0000-0000-0000-000000000000' });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /find_doctors/);
+  assert.deepEqual(queried, [doctorId], 'only the real id reached the database');
+}
+console.log('OK slot lookup resolves the doctor reference');
+
 console.log('All hospital logic checks passed.');

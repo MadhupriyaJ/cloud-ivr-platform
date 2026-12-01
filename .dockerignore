@@ -1,0 +1,11 @@
+**/node_modules
+**/dist
+backend-nestjs/public
+**/.env
+**/.env.*
+!**/.env.example
+.git
+.github
+**/*.log
+**/.vscode
+**/.idea

@@ -32,6 +32,22 @@ export class PhoneNumberEntity {
   @Column({ name: 'GreetingOverride', type: 'nvarchar', length: 500, nullable: true })
   greetingOverride!: string | null;
 
+  /** Emergency destination for this line (008). */
+  @Column({ name: 'EmergencyNumber', type: 'nvarchar', length: 32, nullable: true })
+  emergencyNumber!: string | null;
+
+  /** Keypad menu JSON; null = built-in default (008). */
+  @Column({ name: 'DtmfMenuJson', type: 'nvarchar', nullable: true })
+  dtmfMenuJson!: string | null;
+
+  /** ai_first (default) | menu_first (008). */
+  @Column({ name: 'MenuMode', type: 'nvarchar', length: 20, nullable: true })
+  menuMode!: string | null;
+
+  /** off (default) | consent_required (009). */
+  @Column({ name: 'RecordingMode', type: 'nvarchar', length: 30, nullable: true })
+  recordingMode!: string | null;
+
   @Column({ name: 'IsActive', type: 'bit', default: true })
   isActive!: boolean;
 

@@ -3,8 +3,10 @@ import { DomainRulesService } from './domain-rules.service';
 import { CreateDomainRuleDto } from './dto/create-domain-rule.dto';
 import { UpdateDomainRuleDto } from './dto/update-domain-rule.dto';
 import { CacheService } from '../../common/cache.service';
+import { RequirePermissions } from '../auth/auth.decorators';
 
 @Controller('domains/:domainId/rules')
+@RequirePermissions('ivr_config:read')
 export class DomainRulesController {
   constructor(
     private readonly service: DomainRulesService,
@@ -18,6 +20,7 @@ export class DomainRulesController {
     }), 60_000);
   }
 
+  @RequirePermissions('ivr_config:write')
   @Post()
   async create(@Param('domainId') domainId: string, @Body() payload: CreateDomainRuleDto) {
     this.cache.invalidate(`rules:${domainId}`);
@@ -25,6 +28,7 @@ export class DomainRulesController {
     return this.service.create(domainId, payload);
   }
 
+  @RequirePermissions('ivr_config:write')
   @Patch(':ruleId')
   async update(
     @Param('domainId') domainId: string,
@@ -36,6 +40,7 @@ export class DomainRulesController {
     return this.service.update(domainId, ruleId, payload);
   }
 
+  @RequirePermissions('ivr_config:delete')
   @Delete(':ruleId')
   async remove(@Param('domainId') domainId: string, @Param('ruleId') ruleId: string) {
     this.cache.invalidate(`rules:${domainId}`);

@@ -5,6 +5,8 @@ import { DomainRulesService } from '../domain-rules/domain-rules.service';
 import { PromptTemplatesService } from '../prompt-templates/prompt-templates.service';
 import { DomainService } from './domain.service';
 import { CreateDomainDto } from './dto/create-domain.dto';
+import { RequirePermissions } from '../auth/auth.decorators';
+import { Audit } from '../audit/audit.interceptor';
 
 const CACHE_TTL = 60_000; // 60 seconds for domain list
 
@@ -23,6 +25,7 @@ function normalizeLanguages(value: unknown): string | null | undefined {
 }
 
 @Controller('domains')
+@RequirePermissions('ivr_config:read')
 export class DomainController {
   constructor(
     private readonly domainService: DomainService,
@@ -288,6 +291,7 @@ export class DomainController {
     }, CACHE_TTL);
   }
 
+  @RequirePermissions('ivr_config:write')
   @Post('generate')
   async generate(
     @Body()
@@ -327,6 +331,8 @@ export class DomainController {
     return this.toLegacyDomain(created);
   }
 
+  @RequirePermissions('ivr_config:write')
+  @Audit({ action: 'ivr_config.domain_create', resourceType: 'domain', category: 'admin' })
   @Post()
   async create(@Body() payload: any) {
     const created = await this.domainService.create({
@@ -360,6 +366,8 @@ export class DomainController {
     return this.toLegacyDomain(created);
   }
 
+  @RequirePermissions('ivr_config:write')
+  @Audit({ action: 'ivr_config.domain_update', resourceType: 'domain', category: 'admin', idFrom: { param: 'domainCode' } })
   @Put(':domainCode')
   async update(@Param('domainCode') domainCode: string, @Body() payload: any) {
     const updated = await this.domainService.updateByCode(domainCode, {
@@ -388,6 +396,8 @@ export class DomainController {
     return this.toLegacyDomain(updated);
   }
 
+  @RequirePermissions('ivr_config:delete')
+  @Audit({ action: 'ivr_config.domain_delete', resourceType: 'domain', category: 'admin', idFrom: { param: 'domainCode' } })
   @Delete(':domainCode')
   async remove(@Param('domainCode') domainCode: string) {
     await this.domainService.deleteByCode(domainCode);

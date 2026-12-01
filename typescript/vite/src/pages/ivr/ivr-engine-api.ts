@@ -6,6 +6,7 @@
  */
 
 import { cachedFetch, invalidateCachePrefix as invalidateFrontendCache } from './apiCache';
+import { authFetch } from '@/auth/session';
 
 function resolveApiBase(): string {
   if (import.meta.env.DEV) return '';
@@ -17,7 +18,7 @@ function resolveApiBase(): string {
 const API_BASE = resolveApiBase();
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, init);
+  const response = await authFetch(`${API_BASE}${path}`, init);
   if (!response.ok) {
     const body = await response.text().catch(() => '');
     throw new Error(`${init?.method || 'GET'} ${path} failed (${response.status}): ${body}`);

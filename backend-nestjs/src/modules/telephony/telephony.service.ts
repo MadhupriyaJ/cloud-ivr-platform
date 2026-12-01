@@ -1,4 +1,5 @@
-import { Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit, Optional } from '@nestjs/common';
+import { parseMenu } from './dtmf-menu';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { PhoneNumberEntity } from './phone-number.entity';
@@ -9,6 +10,12 @@ import { DomainService } from '../domains/domain.service';
 import { AgentsService } from '../agents/agents.service';
 import { EscalationEventsService } from '../escalations/escalation-events.service';
 import type { EscalationEntity } from '../escalations/escalation.entity';
+import { buildChain } from './fallback-policy';
+import { AuditService } from '../audit/audit.service';
+import { TelemetryService } from '../../common/telemetry';
+
+/** In-process view of calls that left (or are leaving) the AI; mirrored to CallSessions. */
+type CallFallbackState = { emergency: boolean; reason: string | null; at: number };
 
 export type ResolvedInboundNumber = {
   phoneNumber: PhoneNumberEntity | null;
@@ -32,6 +39,12 @@ export class TelephonyService implements OnModuleInit {
   /** Base URL captured from the first inbound webhook, used by later transfers. */
   private lastKnownBaseUrl = '';
 
+  /**
+   * Fallback / emergency flags by CallSid. Kept in memory as well as in the
+   * database so routing still works if the database is the thing that failed.
+   */
+  private readonly fallbackState = new Map<string, CallFallbackState>();
+
   constructor(
     @InjectRepository(PhoneNumberEntity)
     private readonly phoneNumbers: Repository<PhoneNumberEntity>,
@@ -41,13 +54,17 @@ export class TelephonyService implements OnModuleInit {
     private readonly domainService: DomainService,
     private readonly agentsService: AgentsService,
     private readonly events: EscalationEventsService,
+    private readonly audit: AuditService,
+    @Optional() private readonly telemetry?: TelemetryService,
   ) {}
 
   onModuleInit(): void {
     // A phone escalation is only real once the caller is actually moved to a
     // human, so the transfer is driven off the escalation lifecycle events.
     this.events.on('escalation.assigned', (event) => {
-      if (event.escalation?.callSid) {
+      // An emergency call is already being dialled to the emergency team;
+      // assigning an agent must not pull it away.
+      if (event.escalation?.callSid && !this.fallbackState.get(event.escalation.callSid)?.emergency) {
         void this.transferCallForEscalation(event.escalation).catch((error) =>
           this.logger.error(`Live transfer failed: ${String(error)}`),
         );
@@ -62,6 +79,7 @@ export class TelephonyService implements OnModuleInit {
   }
 
   async createNumber(payload: CreatePhoneNumberDto): Promise<PhoneNumberEntity> {
+    assertValidMenu(payload.dtmfMenuJson);
     const entity = this.phoneNumbers.create({
       ...payload,
       phoneNumber: normalizeNumber(payload.phoneNumber),
@@ -76,6 +94,7 @@ export class TelephonyService implements OnModuleInit {
     if (!entity) {
       throw new NotFoundException(`Phone number ${phoneNumberId} not found`);
     }
+    assertValidMenu(payload.dtmfMenuJson);
     Object.assign(entity, payload);
     if (payload.phoneNumber) {
       entity.phoneNumber = normalizeNumber(payload.phoneNumber);
@@ -165,6 +184,10 @@ export class TelephonyService implements OnModuleInit {
     return this.callSessions.save(entity);
   }
 
+  async recordMenuSelection(callSid: string, selection: string): Promise<void> {
+    await this.callSessions.update({ callSid }, { menuSelection: selection.slice(0, 20) });
+  }
+
   async attachConversation(callSid: string, conversationId: string): Promise<void> {
     await this.callSessions.update({ callSid }, { conversationId });
   }
@@ -191,6 +214,7 @@ export class TelephonyService implements OnModuleInit {
         input.durationSeconds ??
         Math.max(0, Math.round((call.endedAt.getTime() - call.startedAt.getTime()) / 1000));
       call.hangupCause = input.hangupCause ?? input.status;
+      if (input.status === 'completed' && call.durationSeconds !== null) this.telemetry?.metric('calls.duration_s', call.durationSeconds);
     }
     await this.callSessions.save(call);
   }
@@ -204,6 +228,86 @@ export class TelephonyService implements OnModuleInit {
 
   async getCallBySid(callSid: string): Promise<CallSessionEntity | null> {
     return this.callSessions.findOne({ where: { callSid } });
+  }
+
+  /* ─────────────── AI failure / emergency state ─────────────── */
+
+  /**
+   * Flag a call as an emergency before its media stream is closed. The
+   * fallback webhook Twilio calls next reads this and dials the emergency
+   * chain. Returns false when the call was already flagged (idempotent).
+   */
+  async markEmergency(callSid: string, reason: string): Promise<boolean> {
+    const current = this.fallbackState.get(callSid);
+    if (current?.emergency) return false;
+    this.fallbackState.set(callSid, { emergency: true, reason: current?.reason ?? reason, at: Date.now() });
+    this.pruneFallbackState();
+    await this.callSessions
+      .update({ callSid }, { isEmergency: true, emergencyRoutedAt: new Date(), fallbackReason: current?.reason ?? reason, fallbackAt: new Date() })
+      .catch((error) => this.logger.error(`Could not persist emergency flag for ${callSid}: ${String(error)}`));
+    this.telemetry?.event('calls.emergency', { reason: reason.slice(0, 40) });
+    this.audit.record({ action: 'call.emergency_routed', resourceType: 'call_session', resourceId: callSid, category: 'call', actor: { type: 'system', id: 'telephony' }, metadata: { reason } });
+    return true;
+  }
+
+  /** Record why the AI let go of a call (first reason wins). */
+  async markFallback(callSid: string, reason: string): Promise<void> {
+    const current = this.fallbackState.get(callSid);
+    if (current?.reason) return;
+    this.fallbackState.set(callSid, { emergency: current?.emergency ?? false, reason, at: Date.now() });
+    this.pruneFallbackState();
+    await this.callSessions
+      .update({ callSid }, { fallbackReason: reason, fallbackAt: new Date() })
+      .catch((error) => this.logger.error(`Could not persist fallback reason for ${callSid}: ${String(error)}`));
+    this.telemetry?.event('calls.ai_fallback', { reason });
+    this.audit.record({ action: 'call.ai_fallback', resourceType: 'call_session', resourceId: callSid, category: 'call', outcome: 'failure', actor: { type: 'system', id: 'telephony' }, metadata: { reason } });
+  }
+
+  /** Memory first, then the call log. */
+  async fallbackStateOf(callSid: string): Promise<{ emergency: boolean; reason: string | null }> {
+    const memory = this.fallbackState.get(callSid);
+    if (memory) return { emergency: memory.emergency, reason: memory.reason };
+    const call = await this.getCallBySid(callSid).catch(() => null);
+    return { emergency: Boolean(call?.isEmergency), reason: call?.fallbackReason ?? null };
+  }
+
+  private pruneFallbackState(): void {
+    if (this.fallbackState.size < 2000) return;
+    const cutoff = Date.now() - 6 * 3600_000;
+    for (const [sid, state] of this.fallbackState) if (state.at < cutoff) this.fallbackState.delete(sid);
+  }
+
+  /**
+   * Numbers to try for an emergency on the line `toNumber`: the line's
+   * emergency number, the global emergency number, then the human backups.
+   */
+  async emergencyChain(toNumber: string | null | undefined): Promise<string[]> {
+    const mapping = await this.mappingFor(toNumber);
+    return buildChain(
+      [
+        mapping?.emergencyNumber,
+        process.env.TELEPHONY_EMERGENCY_NUMBER,
+        mapping?.escalationNumber,
+        process.env.TELEPHONY_FALLBACK_AGENT_NUMBER,
+        process.env.TELEPHONY_BACKUP_SUPPORT_NUMBER,
+      ],
+      normalizeNumber,
+    );
+  }
+
+  /** Human numbers to try when the AI is unavailable. */
+  async backupChain(toNumber: string | null | undefined): Promise<string[]> {
+    const mapping = await this.mappingFor(toNumber);
+    return buildChain(
+      [mapping?.escalationNumber, process.env.TELEPHONY_FALLBACK_AGENT_NUMBER, process.env.TELEPHONY_BACKUP_SUPPORT_NUMBER],
+      normalizeNumber,
+    );
+  }
+
+  async mappingFor(toNumber: string | null | undefined): Promise<PhoneNumberEntity | null> {
+    const normalized = normalizeNumber(toNumber);
+    if (!normalized) return null;
+    return this.phoneNumbers.findOne({ where: { phoneNumber: normalized } }).catch(() => null);
   }
 
   /* ─────────────── Live transfer ─────────────── */
@@ -270,6 +374,13 @@ export class TelephonyService implements OnModuleInit {
     const twimlUrl = `${base}/api/telephony/voice/transfer/${escalation.escalationId}`;
     return this.twilio.redirectCall(escalation.callSid, twimlUrl);
   }
+}
+
+/** Reject a keypad menu the call flow could not use. */
+function assertValidMenu(json: string | null | undefined): void {
+  if (!json) return;
+  const { problems } = parseMenu(json);
+  if (problems.length) throw new BadRequestException({ statusCode: 400, message: problems });
 }
 
 /** Normalize to E.164-ish: keep a leading +, strip spaces and separators. */

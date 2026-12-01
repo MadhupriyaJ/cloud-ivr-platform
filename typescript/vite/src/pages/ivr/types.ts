@@ -1,14 +1,30 @@
 export type ServerMessage =
-  | { type: 'output_audio'; audio: string }
-  | { type: 'output_text'; text: string }
+  | { type: 'output_audio'; audio: string; itemId?: string }
+  | { type: 'output_text'; text: string; itemId?: string }
   | { type: 'output_text_done' }
-  | { type: 'input_transcript'; text: string }
+  | { type: 'caller_speech_started'; itemId?: string }
+  | { type: 'input_transcript_delta'; text: string; itemId?: string }
+  | { type: 'input_transcript'; text: string; itemId?: string }
+  | { type: 'input_transcript_failed'; itemId?: string }
+  | { type: 'tool_call'; name: string }
+  | { type: 'tool_result'; name: string; result: Record<string, any> }
   | { type: 'escalated'; escalationId: string; status: string }
-  | { type: 'escalation_failed'; text: string };
+  | { type: 'escalation_failed'; text: string }
+  | { type: 'error'; text: string };
 
 export type ClientMessage =
   | { type: 'input_audio'; audio: string }
+  | { type: 'playback_interrupted'; itemId: string; playedMs: number }
   | { type: 'escalate'; reason?: string };
+
+/** One line of the live conversation shown on the IVR Test page. */
+export type TranscriptEntry = {
+  id: string;
+  role: 'caller' | 'assistant' | 'event';
+  text: string;
+  /** live = still being spoken/transcribed; interrupted = caller cut the reply off. */
+  state: 'live' | 'final' | 'interrupted';
+};
 
 export type IvrStatus = 'idle' | 'connecting' | 'connected';
 
@@ -172,6 +188,14 @@ export type PhoneNumberMapping = {
   escalationNumber: string | null;
   escalationSkillGroup: string | null;
   greetingOverride: string | null;
+  /** Emergency destination for this line; falls back to TELEPHONY_EMERGENCY_NUMBER. */
+  emergencyNumber: string | null;
+  /** ai_first (default) or menu_first. */
+  menuMode: string | null;
+  /** Keypad menu JSON; null = built-in default. */
+  dtmfMenuJson: string | null;
+  /** off | consent_required */
+  recordingMode: string | null;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -201,7 +225,11 @@ export type TelephonyConfig = {
   publicBaseUrl: string;
   callerId: string | null;
   fallbackAgentNumber: string | null;
+  /** TELEPHONY_EMERGENCY_NUMBER is set (the number itself is not sent to the browser). */
+  emergencyNumberConfigured?: boolean;
+  aiConfigured?: boolean;
   defaultDomain: string;
+  warnings?: string[];
   webhooks: {
     incomingCall: string;
     statusCallback: string;

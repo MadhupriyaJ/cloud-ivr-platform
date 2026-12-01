@@ -1,4 +1,4 @@
-import { IsBoolean, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
+import { IsBoolean, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength } from 'class-validator';
 
 /** Dialable number: E.164 preferred, common separators tolerated. */
 const DIALABLE = /^\+?[0-9][0-9\s\-().]{5,24}$/;
@@ -35,6 +35,26 @@ export class CreatePhoneNumberDto {
   @IsString()
   @MaxLength(500)
   greetingOverride?: string;
+
+  /** Emergency destination for this line (falls back to TELEPHONY_EMERGENCY_NUMBER). */
+  @IsOptional()
+  @Matches(DIALABLE, { message: 'emergencyNumber must be a dialable number' })
+  emergencyNumber?: string;
+
+  /** Keypad menu JSON (docs/DTMF_CONFIGURATION.md). Validated by the service. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(8000)
+  dtmfMenuJson?: string;
+
+  @IsOptional()
+  @IsIn(['ai_first', 'menu_first'])
+  menuMode?: string;
+
+  /** Recording needs the caller's explicit yes; there is no "record by default" mode. */
+  @IsOptional()
+  @IsIn(['off', 'consent_required'])
+  recordingMode?: string;
 
   @IsOptional()
   @IsBoolean()
@@ -76,6 +96,25 @@ export class UpdatePhoneNumberDto {
   @IsString()
   @MaxLength(500)
   greetingOverride?: string;
+
+  /** Emergency destination for this line (falls back to TELEPHONY_EMERGENCY_NUMBER). */
+  @IsOptional()
+  @Matches(DIALABLE, { message: 'emergencyNumber must be a dialable number' })
+  emergencyNumber?: string;
+
+  /** Keypad menu JSON (docs/DTMF_CONFIGURATION.md). Validated by the service. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(8000)
+  dtmfMenuJson?: string;
+
+  @IsOptional()
+  @IsIn(['ai_first', 'menu_first'])
+  menuMode?: string;
+
+  @IsOptional()
+  @IsIn(['off', 'consent_required'])
+  recordingMode?: string;
 
   @IsOptional()
   @IsBoolean()

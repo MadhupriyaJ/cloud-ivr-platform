@@ -1,6 +1,7 @@
-import { ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
+import { normalizeMobile, phoneLast10, sameDoctorName } from '../../common/phone';
 import { randomUUID } from 'crypto';
 import { DepartmentEntity } from './department.entity';
 import { DoctorEntity } from './doctor.entity';
@@ -19,6 +20,7 @@ import { CreateAppointmentDto } from './dto/create-appointment.dto';
 import { RescheduleAppointmentDto } from './dto/reschedule-appointment.dto';
 import { HospitalIvrRequestDto } from './dto/hospital-ivr-request.dto';
 import { BootstrapHospitalDto } from './dto/bootstrap-hospital.dto';
+import { findBookingConflict } from './booking-rules';
 
 @Injectable()
 export class HospitalService {
@@ -49,6 +51,7 @@ export class HospitalService {
     private readonly billingRepository: Repository<BillingEntity>,
     @InjectRepository(LabReportEntity)
     private readonly labReportRepository: Repository<LabReportEntity>,
+    @Optional() @InjectDataSource() private readonly dataSource?: DataSource,
   ) {}
 
   async bootstrap(payload: BootstrapHospitalDto): Promise<any> {
@@ -174,10 +177,12 @@ export class HospitalService {
 
   async createPatient(payload: CreatePatientDto): Promise<PatientEntity> {
     const sanitizedName = this.cleanPatientName(payload.fullName);
-    const existing = await this.patientRepository.findOne({
-      where: { phoneNumber: payload.phoneNumber },
-      order: { createdAt: 'DESC' },
-    });
+    // Every number is stored as +91XXXXXXXXXX, and one mobile is one patient:
+    // "9876543210", "+91 98765 43210" and "09876543210" find the same record.
+    const phone = normalizeMobile(payload.phoneNumber);
+    if (!phone.ok) throw new BadRequestException(`Invalid mobile number: ${phone.reason}`);
+    payload = { ...payload, phoneNumber: phone.e164 };
+    const existing = await this.findPatientByLast10(phone.last10);
 
     if (existing) {
       const nextPayload: Partial<CreatePatientDto> = {
@@ -215,10 +220,83 @@ export class HospitalService {
     }
 
     if (phoneNumber) {
-      query.orWhere('patient.PhoneNumber = :phoneNumber', { phoneNumber });
+      const last10 = phoneLast10(phoneNumber);
+      if (last10.length === 10) query.orWhere('patient.PhoneNumber LIKE :phoneSuffix', { phoneSuffix: `%${last10}` });
     }
 
     return query.orderBy('patient.CreatedAt', 'DESC').getOne();
+  }
+
+  /**
+   * Active doctors that look like the same person listed twice ("Dr. Paul
+   * Vincent" and "Dr. D. Paul Vincent"), with their upcoming appointments.
+   */
+  async findDuplicateDoctors(): Promise<Array<{ match: 'same' | 'compatible'; doctors: Array<{ doctorId: string; doctorName: string; departmentName: string; upcomingAppointments: number }> }>> {
+    const doctors = await this.listDoctors();
+    const counts: any[] = await this.appointmentRepository.query(
+      "SELECT DoctorId, COUNT(*) AS n FROM Appointments WHERE AppointmentStatus IN ('booked', 'rescheduled') AND AppointmentDate >= CAST(GETDATE() AS date) GROUP BY DoctorId",
+    );
+    const upcoming = new Map(counts.map((row) => [String(row.DoctorId).toLowerCase(), Number(row.n)]));
+    const groups: Array<{ match: 'same' | 'compatible'; doctors: any[] }> = [];
+    const used = new Set<string>();
+    for (const [index, doctor] of doctors.entries()) {
+      if (used.has(doctor.doctorId)) continue;
+      const twins = doctors.slice(index + 1).filter((other) => !used.has(other.doctorId) && sameDoctorName(doctor.doctorName, other.doctorName) !== 'different');
+      if (!twins.length) continue;
+      const members = [doctor, ...twins];
+      members.forEach((member) => used.add(member.doctorId));
+      groups.push({
+        match: twins.every((other) => sameDoctorName(doctor.doctorName, other.doctorName) === 'same') ? 'same' : 'compatible',
+        doctors: members.map((member) => ({
+          doctorId: String(member.doctorId),
+          doctorName: String(member.doctorName),
+          departmentName: String(member.departmentName),
+          upcomingAppointments: upcoming.get(String(member.doctorId).toLowerCase()) ?? 0,
+        })),
+      });
+    }
+    return groups;
+  }
+
+  /** Hide a duplicate (or returning) doctor from the IVR. Refuses while patients are booked with them. */
+  async setDoctorActive(doctorId: string, isActive: boolean): Promise<{ doctorId: string; isActive: boolean }> {
+    const doctor = await this.doctorRepository.findOne({ where: { doctorId } });
+    if (!doctor) throw new NotFoundException('Doctor not found.');
+    if (!isActive) {
+      const [{ n }] = await this.appointmentRepository.query(
+        "SELECT COUNT(*) AS n FROM Appointments WHERE DoctorId = @0 AND AppointmentStatus IN ('booked', 'rescheduled') AND AppointmentDate >= CAST(GETDATE() AS date)",
+        [doctorId],
+      );
+      if (Number(n) > 0) {
+        throw new ConflictException(`${doctor.doctorName} has ${n} upcoming appointment(s); move them to the other entry first.`);
+      }
+    }
+    await this.doctorRepository.update({ doctorId }, { isActive });
+    return { doctorId, isActive };
+  }
+
+  /** Newest patient whose number ends in these 10 digits (older rows use mixed formats). */
+  async findPatientByLast10(last10: string): Promise<PatientEntity | null> {
+    if (!/^\d{10}$/.test(last10)) return null;
+    return this.patientRepository
+      .createQueryBuilder('patient')
+      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
+      .orderBy('patient.CreatedAt', 'DESC')
+      .getOne();
+  }
+
+  /** All patient ids that share a mobile with this patient (duplicates from older data included). */
+  private async samePersonPatientIds(patientId: string): Promise<string[]> {
+    const patient = await this.patientRepository.findOne({ where: { patientId } });
+    const last10 = phoneLast10(patient?.phoneNumber);
+    if (!patient || last10.length !== 10) return [patientId];
+    const rows = await this.patientRepository
+      .createQueryBuilder('patient')
+      .select('patient.PatientId', 'patientId')
+      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
+      .getRawMany();
+    const ids = new Set([patientId, ...rows.map((row: any) => String(row.patientId))].map((id) => id.toLowerCase()));
+    return [...ids];
   }
 
   async createAppointment(payload: CreateAppointmentDto): Promise<any> {
@@ -250,23 +328,38 @@ export class HospitalService {
       }
     }
 
-    // A patient may hold appointments with several doctors (cardiology and
-    // orthopedics, say). What is refused is a second upcoming booking with the
-    // same doctor — that should be a reschedule — and two bookings at the same
-    // date and time.
+    // One booking at a time per person (same mobile): without this, two
+    // requests in the same second both passed the duplicate check and both
+    // booked. sp_getapplock serialises across connections and instances.
+    const lockKey = `booking:${phoneLast10(patient.phoneNumber) || patient.patientId}`;
+    const book = (manager?: EntityManager) => this.bookLocked(patient!, payload, appointmentTime, manager);
+    if (!this.dataSource) return book();
+    return this.dataSource.transaction(async (manager) => {
+      const [lock] = await manager.query(
+        "DECLARE @result INT; EXEC @result = sp_getapplock @Resource = @0, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT @result AS result;",
+        [lockKey],
+      );
+      if (Number(lock?.result) < 0) throw new ConflictException('Another booking for this patient is in progress. Try again.');
+      return book(manager);
+    });
+  }
+
+  private async bookLocked(
+    patient: PatientEntity,
+    payload: CreateAppointmentDto,
+    appointmentTime: string,
+    manager?: EntityManager,
+  ): Promise<any> {
+    const appointments = manager ? manager.getRepository(AppointmentEntity) : this.appointmentRepository;
+    // Follow-up visits with the same doctor on another date are fine. Refused:
+    // the same doctor twice on one day, and two doctors at the same date and time.
     const conflict = await this.findConflictingAppointment(
       patient.patientId,
       payload.doctorId,
       payload.appointmentDate,
       appointmentTime,
     );
-    if (conflict) {
-      throw new ConflictException(
-        conflict.sameDoctor
-          ? `This patient already has an upcoming appointment with ${conflict.doctorName} on ${toDateOnly(conflict.appointmentDate)} at ${toTimeText(conflict.appointmentTime).slice(0, 5)}; reschedule it instead.`
-          : `This patient already has another appointment at ${toTimeText(conflict.appointmentTime).slice(0, 5)} on ${toDateOnly(conflict.appointmentDate)}.`,
-      );
-    }
+    if (conflict) throw new ConflictException(conflictMessage(conflict));
 
     const doctor = await this.doctorRepository.findOne({ where: { doctorId: payload.doctorId } });
     if (!doctor) {
@@ -280,17 +373,17 @@ export class HospitalService {
     );
 
     // Reserve atomically: two callers racing for the last slot must not both win.
-    if (!schedule || !(await this.reserveSlot(schedule.scheduleId))) {
+    if (!schedule || !(await this.reserveSlot(schedule.scheduleId, manager))) {
       throw new NotFoundException('No available slot found for the requested doctor, date, and time.');
     }
 
-    const appointment = this.appointmentRepository.create({
+    const appointment = appointments.create({
       appointmentCode: this.buildCode('APT'),
       patientId: patient.patientId,
       doctorId: payload.doctorId,
       departmentId: payload.departmentId,
       appointmentDate: payload.appointmentDate,
-      appointmentTime,
+      appointmentTime: timeColumnValue(appointmentTime),
       reasonForVisit: payload.reasonForVisit ?? null,
       appointmentStatus: 'booked',
       bookedChannel: 'ivr',
@@ -299,18 +392,22 @@ export class HospitalService {
 
     let saved;
     try {
-      saved = await this.appointmentRepository.save(appointment);
+      saved = await appointments.save(appointment);
     } catch (error) {
-      // Give the slot back if the appointment itself could not be stored.
-      await this.releaseSlot(schedule.scheduleId);
+      // Give the slot back if the appointment itself could not be stored
+      // (inside a transaction the rollback does this).
+      if (!manager) await this.releaseSlot(schedule.scheduleId);
+      if (/UX_Appointments_ActiveSlot|duplicate key/i.test(String((error as Error)?.message))) {
+        throw new ConflictException('This patient already has this appointment.');
+      }
       throw error;
     }
-    return this.getAppointmentDetails(saved.appointmentId);
+    return this.getAppointmentDetails(saved.appointmentId, manager);
   }
 
   /** Take one slot if any is left. Returns false when the slot is full. */
-  private async reserveSlot(scheduleId: string): Promise<boolean> {
-    const result = await this.scheduleRepository
+  private async reserveSlot(scheduleId: string, manager?: EntityManager): Promise<boolean> {
+    const result = await (manager ? manager.getRepository(DoctorScheduleEntity) : this.scheduleRepository)
       .createQueryBuilder()
       .update()
       .set({ availableSlots: () => 'AvailableSlots - 1' })
@@ -396,7 +493,7 @@ export class HospitalService {
     }
 
     if (filters.phoneNumber) {
-      query.andWhere('patient.PhoneNumber = :phoneNumber', { phoneNumber: filters.phoneNumber });
+      query.andWhere('patient.PhoneNumber LIKE :phoneSuffix', { phoneSuffix: `%${phoneLast10(filters.phoneNumber)}` });
     }
 
     return query
@@ -431,6 +528,17 @@ export class HospitalService {
       return this.getAppointmentDetails(appointmentId);
     }
 
+    // Moving onto a day that already has this doctor, or onto a time already
+    // taken by another of the patient's appointments, would create a duplicate.
+    const conflict = await this.findConflictingAppointment(
+      appointment.patientId,
+      appointment.doctorId,
+      payload.appointmentDate,
+      appointmentTime,
+      appointment.appointmentId,
+    );
+    if (conflict) throw new ConflictException(conflictMessage(conflict));
+
     if (!nextSchedule || !(await this.reserveSlot(nextSchedule.scheduleId))) {
       throw new NotFoundException('Requested reschedule slot is unavailable.');
     }
@@ -439,7 +547,7 @@ export class HospitalService {
     }
 
     appointment.appointmentDate = payload.appointmentDate;
-    appointment.appointmentTime = appointmentTime;
+    appointment.appointmentTime = timeColumnValue(appointmentTime);
     appointment.appointmentStatus = 'rescheduled';
 
     await this.appointmentRepository.save(appointment);
@@ -1055,8 +1163,9 @@ export class HospitalService {
     };
   }
 
-  private async getAppointmentDetails(appointmentId: string): Promise<any> {
-    const result = await this.appointmentRepository
+  private async getAppointmentDetails(appointmentId: string, manager?: EntityManager): Promise<any> {
+    // Inside a booking transaction the new row is only visible on that connection.
+    const result = await (manager ? manager.getRepository(AppointmentEntity) : this.appointmentRepository)
       .createQueryBuilder('appointment')
       .innerJoin(PatientEntity, 'patient', 'patient.PatientId = appointment.PatientId')
       .innerJoin(DoctorEntity, 'doctor', 'doctor.DoctorId = appointment.DoctorId')
@@ -1511,27 +1620,33 @@ export class HospitalService {
     return `Current backend doctor directory is ${summary}.`;
   }
 
-  private async findConflictingAppointment(
+  async findConflictingAppointment(
     patientId: string,
     doctorId: string,
     date: string,
     time: string,
+    excludeAppointmentId?: string,
   ): Promise<(any & { sameDoctor: boolean }) | null> {
-    const upcoming = await this.appointmentRepository
+    // "Same person" = same mobile, even if older data has two patient rows for it.
+    // Every kind of conflict is on the requested date, so only that day is read.
+    const patientIds = await this.samePersonPatientIds(patientId);
+    const sameDay = await this.appointmentRepository
       .createQueryBuilder('appointment')
-      .where('appointment.PatientId = :patientId', { patientId })
+      .where('appointment.PatientId IN (:...patientIds)', { patientIds })
       .andWhere('appointment.AppointmentStatus IN (:...statuses)', { statuses: ['booked', 'rescheduled'] })
-      .andWhere('appointment.AppointmentDate >= :today', { today: upcomingIstDates(1)[0] })
+      .andWhere('appointment.AppointmentDate = :date', { date })
       .getMany();
+    const others = excludeAppointmentId
+      ? sameDay.filter((item) => item.appointmentId.toLowerCase() !== excludeAppointmentId.toLowerCase())
+      : sameDay;
 
-    const sameDoctor = upcoming.find((item) => item.doctorId.toLowerCase() === doctorId.toLowerCase());
-    const sameTime = upcoming.find(
-      (item) =>
-        toDateOnly(item.appointmentDate) === date && toTimeText(item.appointmentTime).slice(0, 5) === time.slice(0, 5),
-    );
-    const hit = sameDoctor ?? sameTime;
+    const hit = findBookingConflict(others, { doctorId, date, time }, (item) => ({
+      doctorId: item.doctorId,
+      date: toDateOnly(item.appointmentDate),
+      time: toTimeText(item.appointmentTime),
+    }));
     if (!hit) return null;
-    return { ...(await this.getAppointmentDetails(hit.appointmentId)), sameDoctor: Boolean(sameDoctor) };
+    return { ...(await this.getAppointmentDetails(hit.row.appointmentId)), sameDoctor: hit.sameDoctor };
   }
 
   private async findActiveAppointmentForPatient(patientId: string): Promise<any | null> {
@@ -1689,22 +1804,17 @@ export class HospitalService {
     return doctors.find((item) => value.includes(String(item.doctorName).toLowerCase().replace(/^dr\.?\s*/i, '')) || value.includes(String(item.doctorName).toLowerCase()))?.doctorId;
   }
 
+  /**
+   * Appointment times are whole minutes (HH:MM:00). Seconds or milliseconds
+   * from a request used to be stored as given, so "09:00:00.155" and
+   * "09:00:00.300" looked like different bookings to the duplicate check.
+   */
   private normalizeTime(value: string): string {
     const trimmed = value.trim();
-    if (/^\d{2}:\d{2}$/.test(trimmed)) {
-      return `${trimmed}:00`;
+    if (/^\d{2}:\d{2}(:\d{2}(\.\d{1,7})?)?$/.test(trimmed)) {
+      return `${trimmed.slice(0, 5)}:00`;
     }
-
-    if (/^\d{2}:\d{2}:\d{2}$/.test(trimmed)) {
-      return `${trimmed}.000`;
-    }
-
-    if (/^\d{2}:\d{2}:\d{2}\.\d{1,3}$/.test(trimmed)) {
-      const [base, fractional = ''] = trimmed.split('.');
-      return `${base}.${fractional.padEnd(3, '0').slice(0, 3)}`;
-    }
-
-    throw new NotFoundException('Invalid appointment time format. Use HH:mm or HH:mm:ss.');
+    throw new BadRequestException('Invalid appointment time format. Use HH:mm or HH:mm:ss.');
   }
 
   private async findScheduleByDoctorDateTime(
@@ -1990,17 +2100,28 @@ export class HospitalService {
 
   /** Today and later, not cancelled, earliest first. */
   async listUpcomingAppointmentsForPatient(patientId: string): Promise<any[]> {
+    // Same person = same mobile, as in findConflictingAppointment.
+    const patientIds = new Set((await this.samePersonPatientIds(patientId)).map((id) => String(id).toLowerCase()));
     const rows = await this.listAppointments({});
     const today = upcomingIstDates(1)[0];
     return rows
       .filter(
         (row) =>
-          String(row.patientId).toLowerCase() === patientId.toLowerCase() &&
+          patientIds.has(String(row.patientId).toLowerCase()) &&
           row.appointmentStatus !== 'cancelled' &&
           toDateOnly(row.appointmentDate) >= today,
       )
       .reverse();
   }
+}
+
+/** What staff / the API caller is told when a booking or move is a duplicate. */
+function conflictMessage(conflict: any): string {
+  const date = toDateOnly(conflict.appointmentDate);
+  const time = toTimeText(conflict.appointmentTime).slice(0, 5);
+  return conflict.sameDoctor
+    ? `This patient already has an appointment with ${conflict.doctorName} on ${date} at ${time}; reschedule that one or choose another date.`
+    : `This patient already has another appointment on ${date} at ${time}; choose another time.`;
 }
 
 /** India Standard Time calendar dates, today first (YYYY-MM-DD). */
@@ -2024,6 +2145,20 @@ const pad2 = (value: number) => String(value).padStart(2, '0');
  * Reading them as UTC shifted every value by the server's offset — 5:30 h
  * in India, turning "14 Nov 16:00" into "13 Nov 10:30".
  */
+/**
+ * Value for a TIME column. TypeORM's SQL Server driver turns a time string
+ * into `new Date()` with the hours/minutes/seconds set but the current
+ * milliseconds kept, so "09:00:00" was stored as 09:00:00.441 — and two
+ * bookings of the same slot no longer looked identical. A Date with
+ * milliseconds zeroed is passed through unchanged.
+ */
+export function timeColumnValue(hhmmss: string): any {
+  const [hours, minutes, seconds] = hhmmss.split(':').map((part) => parseInt(part, 10) || 0);
+  const value = new Date();
+  value.setHours(hours, minutes, seconds, 0);
+  return value;
+}
+
 export function toDateOnly(value: unknown): string {
   if (value instanceof Date) return `${value.getFullYear()}-${pad2(value.getMonth() + 1)}-${pad2(value.getDate())}`;
   return String(value ?? '').slice(0, 10);

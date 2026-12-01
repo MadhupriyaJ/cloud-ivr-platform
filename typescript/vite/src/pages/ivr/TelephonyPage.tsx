@@ -28,8 +28,29 @@ const EMPTY_FORM = {
   friendlyName: '',
   escalationNumber: '',
   escalationSkillGroup: '',
-  greetingOverride: ''
+  greetingOverride: '',
+  emergencyNumber: '',
+  menuMode: 'ai_first'
 };
+
+/** Starting point for a custom keypad menu (same as the built-in default). */
+const MENU_TEMPLATE = JSON.stringify(
+  {
+    options: [
+      { digit: '0', action: 'emergency', label: { en: 'For a medical emergency', ta: 'அவசர மருத்துவ உதவிக்கு' } },
+      { digit: '1', action: 'intent', intent: 'appointment booking', label: { en: 'To book an appointment', ta: 'சந்திப்பு முன்பதிவு செய்ய' } },
+      { digit: '2', action: 'intent', intent: 'appointment status, change or cancellation', label: { en: 'To check, change or cancel an appointment', ta: 'சந்திப்பைச் சரிபார்க்க, மாற்ற அல்லது ரத்து செய்ய' } },
+      { digit: '3', action: 'intent', intent: 'lab report assistance', label: { en: 'For lab reports', ta: 'பரிசோதனை அறிக்கைகளுக்கு' } },
+      { digit: '9', action: 'human', label: { en: 'To speak to a staff member', ta: 'ஊழியருடன் பேச' } },
+      { digit: '*', action: 'repeat', label: { en: 'To hear these options again', ta: 'மீண்டும் கேட்க' } }
+    ],
+    timeoutSeconds: 6,
+    maxRetries: 2,
+    speechFallback: true
+  },
+  null,
+  2
+);
 
 function CopyField({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState(false);
@@ -61,6 +82,7 @@ function CopyField({ label, value }: { label: string; value: string }) {
 
 const TelephonyPage = () => {
   const [config, setConfig] = useState<TelephonyConfig | null>(null);
+  const [menuEditor, setMenuEditor] = useState<{ id: string; text: string; emergency: string; mode: string; recording: string } | null>(null);
   const [numbers, setNumbers] = useState<PhoneNumberMapping[]>([]);
   const [calls, setCalls] = useState<CallSession[]>([]);
   const [domains, setDomains] = useState<DomainConfig[]>([]);
@@ -126,7 +148,9 @@ const TelephonyPage = () => {
         friendlyName: form.friendlyName.trim() || undefined,
         escalationNumber: form.escalationNumber.trim() || undefined,
         escalationSkillGroup: form.escalationSkillGroup.trim() || undefined,
-        greetingOverride: form.greetingOverride.trim() || undefined
+        greetingOverride: form.greetingOverride.trim() || undefined,
+        emergencyNumber: form.emergencyNumber.trim() || undefined,
+        menuMode: form.menuMode
       });
       setForm({ ...EMPTY_FORM, domainId: form.domainId });
       setToast({ kind: 'success', text: 'Phone number connected to the IVR.' });
@@ -137,6 +161,26 @@ const TelephonyPage = () => {
       setBusy(false);
     }
   }, [form, load]);
+
+  const onSaveMenu = useCallback(async () => {
+    if (!menuEditor) return;
+    setBusy(true);
+    try {
+      await updatePhoneNumber(menuEditor.id, {
+        dtmfMenuJson: menuEditor.text.trim(),
+        emergencyNumber: menuEditor.emergency.trim() || undefined,
+        menuMode: menuEditor.mode,
+        recordingMode: menuEditor.recording
+      });
+      setMenuEditor(null);
+      setToast({ kind: 'success', text: 'Emergency number and keypad menu saved.' });
+      await load();
+    } catch (error) {
+      setToast({ kind: 'danger', text: `Menu not saved: ${getErrorText(error)}` });
+    } finally {
+      setBusy(false);
+    }
+  }, [menuEditor, load]);
 
   const onToggleActive = useCallback(
     async (mapping: PhoneNumberMapping) => {
@@ -275,6 +319,22 @@ const TelephonyPage = () => {
                   onChange={(event) => setForm({ ...form, greetingOverride: event.target.value })}
                 />
               </div>
+              <div>
+                <label className="form-label">Emergency number</label>
+                <input
+                  className="input"
+                  placeholder="Emergency desk / casualty (+9144…)"
+                  value={form.emergencyNumber}
+                  onChange={(event) => setForm({ ...form, emergencyNumber: event.target.value })}
+                />
+              </div>
+              <div>
+                <label className="form-label">How calls are answered</label>
+                <select className="select" value={form.menuMode} onChange={(event) => setForm({ ...form, menuMode: event.target.value })}>
+                  <option value="ai_first">AI assistant first (keys work during the call)</option>
+                  <option value="menu_first">Keypad menu first, then the assistant</option>
+                </select>
+              </div>
               <div className="md:col-span-2">
                 <button className="btn btn-primary" onClick={() => void onCreate()} disabled={busy}>
                   Connect number
@@ -282,6 +342,62 @@ const TelephonyPage = () => {
               </div>
             </div>
           </div>
+
+          {config?.warnings && config.warnings.length > 0 && (
+            <div className="card border border-danger/40">
+              <div className="card-body text-sm text-danger grid gap-1">
+                {config.warnings.map((warning) => (
+                  <div key={warning}>{warning}</div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {menuEditor && (
+            <div className="card border border-primary/30">
+              <div className="card-header">
+                <h3 className="card-title">Emergency routing and keypad menu</h3>
+              </div>
+              <div className="card-body grid gap-3">
+                <div className="grid md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="form-label">Emergency number for this line</label>
+                    <input className="input" placeholder="+9144…" value={menuEditor.emergency} onChange={(event) => setMenuEditor({ ...menuEditor, emergency: event.target.value })} />
+                  </div>
+                  <div>
+                    <label className="form-label">How calls are answered</label>
+                    <select className="select" value={menuEditor.mode} onChange={(event) => setMenuEditor({ ...menuEditor, mode: event.target.value })}>
+                      <option value="ai_first">AI assistant first (keys work during the call)</option>
+                      <option value="menu_first">Keypad menu first, then the assistant</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="form-label">Call recording</label>
+                  <select className="select" value={menuEditor.recording} onChange={(event) => setMenuEditor({ ...menuEditor, recording: event.target.value })}>
+                    <option value="off">Off</option>
+                    <option value="consent_required">Ask the caller first (records only after they press 1)</option>
+                  </select>
+                </div>
+                <label className="form-label">Keypad menu (JSON)</label>
+                <textarea
+                  className="textarea font-mono text-xs"
+                  rows={16}
+                  value={menuEditor.text}
+                  onChange={(event) => setMenuEditor({ ...menuEditor, text: event.target.value })}
+                />
+                <div className="text-xs text-gray-600">
+                  Actions: emergency, human, intent (with an intent text for the assistant), repeat. An emergency option is required.
+                  Labels in English (en) and Tamil (ta). See docs/DTMF_CONFIGURATION.md.
+                </div>
+                <div className="flex gap-2">
+                  <button className="btn btn-primary" disabled={busy} onClick={() => void onSaveMenu()}>Save</button>
+                  <button className="btn btn-light" onClick={() => setMenuEditor({ ...menuEditor, text: MENU_TEMPLATE })}>Reset to default</button>
+                  <button className="btn btn-light" onClick={() => setMenuEditor(null)}>Close</button>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="card border border-gray-200 shadow-none dark:border-coal-100">
             <div className="card-header">
@@ -294,13 +410,14 @@ const TelephonyPage = () => {
                     <th>Number</th>
                     <th>Domain</th>
                     <th>Escalates to</th>
+                    <th>Emergency</th>
                     <th>Status</th>
                     <th className="text-end">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   {numbers.length === 0 && (
-                    <EmptyRow colSpan={5} text={busy ? 'Loading…' : 'No numbers connected yet.'} />
+                    <EmptyRow colSpan={6} text={busy ? 'Loading…' : 'No numbers connected yet.'} />
                   )}
                   {numbers.map((mapping) => (
                     <tr key={mapping.phoneNumberId}>
@@ -316,6 +433,14 @@ const TelephonyPage = () => {
                       <td className="text-xs">
                         {mapping.escalationNumber || <span className="text-gray-500">agent direct dial</span>}
                       </td>
+                      <td className="text-xs">
+                        {mapping.emergencyNumber || (
+                          <span className={config?.emergencyNumberConfigured ? 'text-gray-500' : 'text-danger'}>
+                            {config?.emergencyNumberConfigured ? 'global number' : 'not set'}
+                          </span>
+                        )}
+                        <div className="text-gray-500">{mapping.menuMode === 'menu_first' ? 'keypad menu first' : 'AI first'}</div>
+                      </td>
                       <td>
                         <span className={`badge badge-sm ${mapping.isActive ? 'badge-success' : 'badge-light'}`}>
                           {mapping.isActive ? 'active' : 'disabled'}
@@ -329,6 +454,13 @@ const TelephonyPage = () => {
                             disabled={busy}
                           >
                             {mapping.isActive ? 'Disable' : 'Enable'}
+                          </button>
+                          <button
+                            className="btn btn-sm btn-light"
+                            onClick={() => setMenuEditor({ id: mapping.phoneNumberId, text: mapping.dtmfMenuJson || MENU_TEMPLATE, emergency: mapping.emergencyNumber || '', mode: mapping.menuMode || 'ai_first', recording: mapping.recordingMode || 'off' })}
+                            disabled={busy}
+                          >
+                            Emergency &amp; keypad
                           </button>
                           <button
                             className="btn btn-sm btn-light"

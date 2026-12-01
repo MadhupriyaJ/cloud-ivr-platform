@@ -1,134 +1,53 @@
-/* eslint-disable no-unused-vars */
-import axios, { AxiosResponse } from 'axios';
 import {
   createContext,
   type Dispatch,
   type PropsWithChildren,
   type SetStateAction,
+  useCallback,
   useEffect,
   useState
 } from 'react';
+import * as session from '../session';
+import type { StaffUser } from '../session';
 
-import * as authHelper from '../_helpers';
-import { type AuthModel, type UserModel } from '@/auth';
-
-const API_URL = import.meta.env.VITE_APP_API_URL;
-export const LOGIN_URL = `${API_URL}/login`;
-export const REGISTER_URL = `${API_URL}/register`;
-export const FORGOT_PASSWORD_URL = `${API_URL}/forgot-password`;
-export const RESET_PASSWORD_URL = `${API_URL}/reset-password`;
-export const GET_USER_URL = `${API_URL}/user`;
-
+/**
+ * Staff authentication against the IVR backend (/api/auth). Replaces the
+ * template's demo JWT provider; see auth/session.ts for token handling.
+ */
 interface AuthContextProps {
   loading: boolean;
   setLoading: Dispatch<SetStateAction<boolean>>;
-  auth: AuthModel | undefined;
-  saveAuth: (auth: AuthModel | undefined) => void;
-  currentUser: UserModel | undefined;
-  setCurrentUser: Dispatch<SetStateAction<UserModel | undefined>>;
-  login: (email: string, password: string) => Promise<void>;
-  loginWithGoogle?: () => Promise<void>;
-  loginWithFacebook?: () => Promise<void>;
-  loginWithGithub?: () => Promise<void>;
-  register: (email: string, password: string, password_confirmation: string) => Promise<void>;
-  requestPasswordResetLink: (email: string) => Promise<void>;
-  changePassword: (
-    email: string,
-    token: string,
-    password: string,
-    password_confirmation: string
-  ) => Promise<void>;
-  getUser: () => Promise<AxiosResponse<any>>;
-  logout: () => void;
+  /** True while a staff session exists. */
+  auth: boolean;
+  currentUser: StaffUser | null;
+  login: (email: string, password: string) => Promise<StaffUser>;
+  logout: () => Promise<void>;
+  /** Restore the session from the refresh cookie (page load / navigation). */
   verify: () => Promise<void>;
+  hasPermission: (...permissions: string[]) => boolean;
+  requestPasswordResetLink: (email: string) => Promise<void>;
+  /** Set a new password with a reset-link token. */
+  changePassword: (email: string, token: string, password: string, passwordConfirmation: string) => Promise<void>;
+  /** Signed-in user changes their own password. */
+  changeOwnPassword: (currentPassword: string, newPassword: string) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextProps | null>(null);
 
 const AuthProvider = ({ children }: PropsWithChildren) => {
   const [loading, setLoading] = useState(true);
-  const [auth, setAuth] = useState<AuthModel | undefined>(authHelper.getAuth());
-  const [currentUser, setCurrentUser] = useState<UserModel | undefined>();
+  const [currentUser, setCurrentUser] = useState<StaffUser | null>(session.getCurrentUser());
 
-  const verify = async () => {
-    if (auth) {
-      try {
-        const { data: user } = await getUser();
-        setCurrentUser(user);
-      } catch {
-        saveAuth(undefined);
-        setCurrentUser(undefined);
-      }
-    }
-  };
+  useEffect(() => session.onSessionChange(setCurrentUser), []);
 
-  const saveAuth = (auth: AuthModel | undefined) => {
-    setAuth(auth);
-    if (auth) {
-      authHelper.setAuth(auth);
-    } else {
-      authHelper.removeAuth();
-    }
-  };
+  const verify = useCallback(async () => {
+    // A live in-memory token is enough; otherwise try the refresh cookie once.
+    if (!session.getAccessToken()) await session.refreshSession();
+  }, []);
 
-  const login = async (email: string, password: string) => {
-    try {
-      const { data: auth } = await axios.post<AuthModel>(LOGIN_URL, {
-        email,
-        password
-      });
-      saveAuth(auth);
-      const { data: user } = await getUser();
-      setCurrentUser(user);
-    } catch (error) {
-      saveAuth(undefined);
-      throw new Error(`Error ${error}`);
-    }
-  };
-
-  const register = async (email: string, password: string, password_confirmation: string) => {
-    try {
-      const { data: auth } = await axios.post(REGISTER_URL, {
-        email,
-        password,
-        password_confirmation
-      });
-      saveAuth(auth);
-      const { data: user } = await getUser();
-      setCurrentUser(user);
-    } catch (error) {
-      saveAuth(undefined);
-      throw new Error(`Error ${error}`);
-    }
-  };
-
-  const requestPasswordResetLink = async (email: string) => {
-    await axios.post(FORGOT_PASSWORD_URL, {
-      email
-    });
-  };
-
-  const changePassword = async (
-    email: string,
-    token: string,
-    password: string,
-    password_confirmation: string
-  ) => {
-    await axios.post(RESET_PASSWORD_URL, {
-      email,
-      token,
-      password,
-      password_confirmation
-    });
-  };
-
-  const getUser = async () => {
-    return await axios.get<UserModel>(GET_USER_URL);
-  };
-
-  const logout = () => {
-    saveAuth(undefined);
-    setCurrentUser(undefined);
+  const changePassword = async (_email: string, token: string, password: string, passwordConfirmation: string) => {
+    if (password !== passwordConfirmation) throw new Error('Passwords do not match.');
+    await session.resetPassword(token, password);
   };
 
   return (
@@ -136,17 +55,18 @@ const AuthProvider = ({ children }: PropsWithChildren) => {
       value={{
         loading,
         setLoading,
-        auth,
-        saveAuth,
+        auth: Boolean(currentUser),
         currentUser,
-        setCurrentUser,
-        login,
-        register,
-        requestPasswordResetLink,
+        login: session.login,
+        logout: session.logout,
+        verify,
+        hasPermission: (...permissions) => {
+          const granted = new Set(currentUser?.permissions ?? []);
+          return permissions.every((permission) => granted.has(permission));
+        },
+        requestPasswordResetLink: session.requestPasswordReset,
         changePassword,
-        getUser,
-        logout,
-        verify
+        changeOwnPassword: session.changePassword
       }}
     >
       {children}

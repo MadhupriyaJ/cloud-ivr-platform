@@ -61,7 +61,31 @@ export class EscalationEventsService {
   publish(event: Omit<EscalationEvent, 'at'>): void {
     const payload: EscalationEvent = { ...event, at: new Date().toISOString() };
     this.emitter.emit(payload.type, payload);
+    this.deliver(payload);
+    // Other instances' agent desks get it through the broker. Backend
+    // listeners (e.g. the phone transfer) run only where the event happened.
+    void this.broker?.publish(JSON.stringify(payload)).catch(() => undefined);
+  }
 
+  /**
+   * Multi-instance fan-out (Redis pub/sub). Remote events go to this
+   * instance's websocket subscribers only, never to backend listeners, so a
+   * transfer is not triggered twice.
+   */
+  useBroker(broker: { publish(message: string): Promise<unknown>; onMessage(handler: (message: string) => void): void }): void {
+    this.broker = broker;
+    broker.onMessage((message) => {
+      try {
+        this.deliver(JSON.parse(message));
+      } catch {
+        // ignore malformed
+      }
+    });
+  }
+
+  private broker: { publish(message: string): Promise<unknown> } | null = null;
+
+  private deliver(payload: EscalationEvent): void {
     for (const [id, handler] of this.subscribers) {
       try {
         handler(payload);

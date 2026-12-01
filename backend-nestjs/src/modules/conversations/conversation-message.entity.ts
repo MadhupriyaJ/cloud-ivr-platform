@@ -20,6 +20,10 @@ export class ConversationMessageEntity {
   @Column({ name: 'SequenceNo', type: 'bigint' })
   sequenceNo!: number;
 
+  /** Phone numbers, long digit runs, emails and dates were masked before storage (007). */
+  @Column({ name: 'IsMasked', type: 'bit', default: false })
+  isMasked!: boolean;
+
   @CreateDateColumn({ name: 'CreatedAt', type: 'datetime2' })
   createdAt!: Date;
 }

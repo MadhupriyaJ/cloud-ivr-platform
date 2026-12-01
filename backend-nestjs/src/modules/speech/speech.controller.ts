@@ -1,7 +1,9 @@
 import { Controller, Get, HttpException, HttpStatus } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { RequirePermissions } from '../auth/auth.decorators';
 
 @Controller('speech')
+@RequirePermissions('ivr_test:use')
 export class SpeechController {
   constructor(private readonly configService: ConfigService) {}
 

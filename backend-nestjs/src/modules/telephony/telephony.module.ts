@@ -11,18 +11,23 @@ import { DomainModule } from '../domains/domain.module';
 import { EscalationsModule } from '../escalations/escalations.module';
 import { RealtimeModule } from '../realtime/realtime.module';
 import { HospitalModule } from '../hospital/hospital.module';
+import { DataProtectionModule } from '../data-protection/data-protection.module';
+import { CallRecordingEntity, RecordingsService } from './recordings.service';
+import { RecordingsController } from './recordings.controller';
+import { NotificationsController } from './notifications.controller';
 
 @Module({
   imports: [
-    TypeOrmModule.forFeature([PhoneNumberEntity, CallSessionEntity]),
+    TypeOrmModule.forFeature([PhoneNumberEntity, CallSessionEntity, CallRecordingEntity]),
+    DataProtectionModule,
     AgentsModule,
     DomainModule,
     EscalationsModule,
     RealtimeModule,
     HospitalModule,
   ],
-  controllers: [TelephonyController],
-  providers: [TelephonyService, TelephonyBridgeService, TwilioService],
+  controllers: [TelephonyController, RecordingsController, NotificationsController],
+  providers: [TelephonyService, TelephonyBridgeService, TwilioService, RecordingsService],
   exports: [TelephonyService, TelephonyBridgeService, TwilioService],
 })
 export class TelephonyModule {}

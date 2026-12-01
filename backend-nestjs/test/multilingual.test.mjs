@@ -18,9 +18,17 @@ console.log('OK language parsing and transcription hint');
 // Instructions
 const both = lang.buildLanguageInstructions('English', ['English', 'Tamil']);
 assert.match(both, /English, Tamil/);
-assert.match(both, /reply in the language the caller is using/i);
+assert.match(both, /Reply in English by default\./);
+assert.match(both, /Switch to Tamil only when the caller actually speaks it/);
+assert.match(both, /Indian accent.* is NOT a reason to switch/);
+assert.doesNotMatch(both, /reply in the language the caller is using/i, 'English line: no "follow every turn" rule');
 assert.match(both, /Tamil with English words/);
 assert.match(both, /பேச்சுத் தமிழ்/);
+assert.equal(lang.defaultReplyLanguage('Tamil', ['English', 'Tamil']), 'English', 'English first whenever the line has English');
+assert.equal(lang.defaultReplyLanguage('Tamil', ['Tamil']), 'Tamil');
+assert.match(lang.replyLanguageDirective('English'), /Keep replying in English unless the caller speaks Tamil/);
+assert.match(lang.replyLanguageDirective('Tamil'), /reply in natural spoken Tamil/);
+assert.doesNotMatch(lang.languageReminder(), /most recent words/, 'one turn can no longer flip the language');
 const any = lang.buildLanguageInstructions('English', []);
 assert.match(any, /any language/);
 const hindiOnly = lang.buildLanguageInstructions('Hindi', ['Hindi']);
@@ -30,7 +38,8 @@ console.log('OK language instructions');
 // Greeting
 const g2 = lang.buildGreetingInstruction('Welcome to City Hospital.', 'English', ['English', 'Tamil']);
 assert.match(g2, /in English/);
-assert.match(g2, /Tamil/);
+assert.match(g2, /one short sentence in English saying the caller can also speak Tamil/);
+assert.doesNotMatch(g2, /[\u0B80-\u0BFF]/, 'greeting has no Tamil-script sentence (it pulled calls into Tamil)');
 assert.match(g2, /Welcome to City Hospital\./);
 const g1 = lang.buildGreetingInstruction('Welcome.', 'English', ['English']);
 assert.doesNotMatch(g1, /also speak/);
@@ -87,4 +96,47 @@ assert.equal(detector.isFallbackReply('மன்னிக்கவும், எ
 assert.equal(detector.isFallbackReply('உங்க appointment confirm ஆயிடுச்சு', 'Sorry, I can only help with appointments.'), false);
 console.log('OK multilingual escalation detection (no false positives on routine requests)');
 
+{
+  const { detectSpokenLanguage } = await import(`${DIST}/modules/realtime/language-policy.js`);
+  const { followUpInstructions } = await import(`${DIST}/modules/realtime/azure-realtime.js`);
+  const lines = ['English', 'Tamil'];
+  assert.equal(detectSpokenLanguage('I want to book an appointment with Dr. Anita Shah.', lines), 'English');
+  assert.equal(detectSpokenLanguage('Yes, please book it.', lines), 'English');
+  assert.equal(detectSpokenLanguage('வணக்கம்! என்னென்ன டாக்டர்ஸ் இருக்காங்க?', lines), 'Tamil');
+  assert.equal(detectSpokenLanguage('நாளைக்கு appointment வேணும்', lines), 'Tamil', 'Tanglish counts as Tamil');
+  assert.equal(detectSpokenLanguage('यस, प्लीज बुक इट.', lines), null, 'a script the line does not support is a transcription slip');
+  assert.equal(detectSpokenLanguage('यस, प्लीज बुक इट.', []), 'Hindi');
+  assert.equal(detectSpokenLanguage('Sari, Nandri.', lines), 'Tamil', 'romanised Tamil is Tamil');
+  assert.equal(detectSpokenLanguage('enakku naalaiku appointment venum', lines), 'Tamil');
+  assert.equal(detectSpokenLanguage('hmm', lines), null, 'noise decides nothing');
+  // The reported bug: Indian English transcribed in Tamil script.
+  assert.equal(detectSpokenLanguage('யஸ், ப்ளீஸ் புக் இட்.', lines), 'English', 'English words in Tamil script are English');
+  assert.equal(detectSpokenLanguage('ஐ வான்ட் டு புக் அப்பாயின்ட்மென்ட்', lines), 'English');
+  assert.equal(detectSpokenLanguage('டாக்டர்', lines), null, 'one loanword decides nothing');
+  assert.equal(detectSpokenLanguage('டாக்டர் வேணும்', lines), 'Tamil', 'Tanglish with a Tamil word is Tamil');
+  assert.equal(detectSpokenLanguage('ok', lines), null, 'one word is too little');
+
+  assert.equal(followUpInstructions('BASE', null), undefined, 'unsure: nothing pinned');
+
+  // Per-call state: English first, Tamil only on clear Tamil, back to English only on clear English.
+  const { CallLanguageState } = await import(`${DIST}/modules/realtime/language-policy.js`);
+  const state = new CallLanguageState('English', lines);
+  assert.equal(state.current, 'English');
+  assert.deepEqual(state.observe('யஸ் ப்ளீஸ்'), { language: 'English', changed: false }, 'misheard English keeps English');
+  assert.deepEqual(state.observe('டாக்டர்'), { language: 'English', changed: false });
+  assert.deepEqual(state.observe('hmm'), { language: 'English', changed: false });
+  assert.deepEqual(state.observe('எனக்கு நாளைக்கு டாக்டர் பாக்கணும்'), { language: 'Tamil', changed: true });
+  assert.deepEqual(state.observe('okay'), { language: 'Tamil', changed: false }, 'one English word does not switch back');
+  assert.deepEqual(state.observe('yes please'), { language: 'Tamil', changed: false }, 'short English turn: wait for a second one');
+  assert.deepEqual(state.observe('book it'), { language: 'English', changed: true }, 'second English turn in a row switches back');
+  assert.deepEqual(state.observe('எனக்கு appointment வேணும்'), { language: 'Tamil', changed: true });
+  assert.deepEqual(state.observe('I want to cancel my appointment please'), { language: 'English', changed: true }, 'a clear English sentence switches back at once');
+  const tamilOnly = new CallLanguageState('Tamil', ['Tamil']);
+  assert.equal(tamilOnly.current, 'Tamil');
+  const pinned = followUpInstructions('BASE', 'English').instructions;
+  assert.ok(pinned.startsWith('BASE '), 'session instructions are repeated');
+  assert.match(pinned, /speaking English\. Reply only in English\./);
+  assert.match(followUpInstructions('BASE', 'Tamil').instructions, /Reply only in Tamil, keeping any English words/);
+}
+console.log('OK caller language detection and tool follow-up pin');
 console.log('All multilingual checks passed.');

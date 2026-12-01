@@ -2,11 +2,14 @@ import { useEffect, useState } from 'react';
 import { TMenuConfig, MenuItem, MenuLink, MenuTitle, Menu } from '@/components/menu';
 import { useDemo1Layout } from '../Demo1LayoutProvider';
 import { MENU_MEGA } from '@/config';
+import { menuForPermissions } from '@/config/menu.config';
+import { useAuthContext } from '@/auth/useAuthContext';
 
 /** Top header bar: a flat row of quick links to the main IVR screens. */
 const MegaMenuInner = () => {
   const [disabled, setDisabled] = useState(true); // Initially set disabled to true
   const { layout, sidebarMouseLeave, setMegaMenuEnabled } = useDemo1Layout();
+  const { hasPermission } = useAuthContext();
 
   // Re-enable the menu shortly after the sidebar changes, so a sidebar hover
   // does not accidentally open header items.
@@ -43,7 +46,7 @@ const MegaMenuInner = () => {
       highlight={true}
       className="flex-col lg:flex-row gap-5 lg:gap-7.5 p-5 lg:p-0"
     >
-      {build(MENU_MEGA)}
+      {build(menuForPermissions(MENU_MEGA, hasPermission))}
     </Menu>
   );
 };

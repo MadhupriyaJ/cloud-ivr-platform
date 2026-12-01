@@ -1,13 +1,51 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { websocketTicket, withTicket } from '@/auth/session';
 import { fromBase64, floatToPcm16, rmsLevel, toBase64 } from './audio';
-import type { ClientMessage, IvrStatus, ServerMessage } from './types';
+import type { ClientMessage, IvrStatus, ServerMessage, TranscriptEntry } from './types';
+
+/*
+ * Browser side of the realtime voice IVR (same AI, tools and language rules
+ * as a phone call). Microphone audio streams to the backend /ws socket; the
+ * assistant's audio streams back and is played here.
+ *
+ * Barge-in: when the backend reports that the caller started speaking, the
+ * assistant's audio is stopped at once and the backend is told how much of
+ * the reply was actually heard, so the model knows where it was cut off.
+ *
+ * While the assistant is talking, microphone audio is forwarded only when it
+ * is clearly the caller (louder than what is left of the speaker echo after
+ * the browser's echo cancellation). Headphones make this foolproof.
+ */
 
 const SAMPLE_RATE = 24000;
-const SILENCE_RMS_THRESHOLD = 0.003;
-const SILENCE_KEEPALIVE_INTERVAL = 3;
-const ASSISTANT_PLAYBACK_GUARD_SECONDS = 0.06;
-const MAX_LOG_LINES = 300;
-const AVATAR_ENABLED = true;
+/** ~43 ms of audio per microphone frame at 24 kHz. */
+const FRAME_SIZE = 1024;
+/** Mic level (RMS) that counts as the caller talking over the assistant. */
+const BARGE_IN_RMS = 0.025;
+/** Consecutive loud frames (~85 ms) before mic audio is let through during playback. */
+const BARGE_IN_FRAMES = 2;
+/** Frames kept from just before the gate opened, so the first word is not lost (~340 ms). */
+const PREROLL_FRAMES = 8;
+/** Quiet frames (~0.5 s) after which the gate closes again if it was only echo. */
+const GATE_HOLD_FRAMES = 12;
+const MAX_ENTRIES = 400;
+
+const TOOL_LABELS: Record<string, string> = {
+  find_doctors: 'Looking up doctors',
+  get_available_slots: 'Checking free slots',
+  verify_patient: 'Verifying the patient',
+  register_patient: 'Registering a new patient',
+  book_appointment: 'Booking the appointment',
+  list_my_appointments: 'Reading the patient’s appointments',
+  send_appointment_sms: 'Texting the appointment details',
+  cancel_appointment: 'Cancelling the appointment',
+  reschedule_appointment: 'Rescheduling the appointment',
+  get_lab_reports: 'Checking lab reports',
+  get_bills: 'Checking bills',
+  escalate_to_human: 'Requesting a staff member'
+};
+
+export type ToolResultEvent = { id: number; name: string; result: Record<string, any> };
 
 function resolveWsUrl(domainId: string): string {
   const fromEnv = import.meta.env.VITE_BACKEND_WS_URL as string | undefined;
@@ -17,270 +55,87 @@ function resolveWsUrl(domainId: string): string {
     const joiner = cleaned.includes('?') ? '&' : '?';
     return `${cleaned}${joiner}domain=${encodedDomain}`;
   }
-
-  // Use the current browser origin so WebSocket works through any proxy/tunnel.
-  // In dev with Vite proxy, /ws is forwarded to the NestJS backend automatically.
+  // Same origin, so it works through the Vite proxy or any reverse proxy.
   const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
   return `${protocol}://${window.location.host}/ws?domain=${encodedDomain}`;
 }
 
-function resolveHttpUrl(path: string): string {
-  const fromEnv = import.meta.env.VITE_BACKEND_HTTP_URL as string | undefined;
-  if (fromEnv && fromEnv.trim()) {
-    return `${fromEnv.trim().replace(/\/+$/, '')}${path}`;
-  }
-  // Use relative paths so requests go through the Vite proxy / any reverse proxy.
-  return path;
-}
+type ScheduledChunk = { source: AudioBufferSourceNode; start: number; duration: number };
 
 export function useRealtimeIvr() {
   const [status, setStatus] = useState<IvrStatus>('idle');
-  const [logs, setLogs] = useState<string[]>([]);
-  const [avatarReady, setAvatarReady] = useState(false);
+  const [entries, setEntries] = useState<TranscriptEntry[]>([]);
+  const [toolResults, setToolResults] = useState<ToolResultEvent[]>([]);
+  const [assistantSpeaking, setAssistantSpeaking] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const processorNodeRef = useRef<ScriptProcessorNode | null>(null);
-  const playCursorRef = useRef<number>(0);
-  const silentFrameCountRef = useRef<number>(0);
-  const aiLiveTextRef = useRef<string>('');
-  const speechRecognizerRef = useRef<any>(null);
-  const avatarVideoElRef = useRef<HTMLVideoElement | null>(null);
-  const avatarPcRef = useRef<RTCPeerConnection | null>(null);
-  const avatarSynthRef = useRef<any>(null);
-  const avatarStreamRef = useRef<MediaStream | null>(null);
-  const avatarSpeakQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const avatarReadyRef = useRef(false);
-  const avatarHasAudioTrackRef = useRef(false);
-  const scriptedHandlerRef = useRef<((utterance: string) => Promise<string | void>) | null>(null);
-  const scriptedSessionRef = useRef(false);
 
-  const appendLog = useCallback((line: string) => {
-    setLogs((prev) => [...prev, line].slice(-MAX_LOG_LINES));
-  }, []);
+  // Playback of the assistant's current reply.
+  const playCursorRef = useRef(0);
+  const playItemIdRef = useRef<string | null>(null);
+  const itemChunksRef = useRef<ScheduledChunk[]>([]);
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const interruptedItemsRef = useRef<Set<string>>(new Set());
 
-  const setAvatarReadyState = useCallback((value: boolean) => {
-    avatarReadyRef.current = value;
-    setAvatarReady(value);
-  }, []);
+  // Barge-in gate while the assistant is talking.
+  const gateOpenRef = useRef(false);
+  const loudFramesRef = useRef(0);
+  const quietFramesRef = useRef(0);
+  const prerollRef = useRef<Float32Array[]>([]);
+  const toolResultIdRef = useRef(0);
 
-  const upsertLiveLog = useCallback((speaker: 'You' | 'AI', text: string) => {
-    const prefix = `${speaker} (live): `;
-    setLogs((prev) => {
-      const next = [...prev];
-      const existing = next.findIndex((line) => line.startsWith(prefix));
-      if (existing >= 0) {
-        next[existing] = `${prefix}${text}`;
-      } else {
-        next.push(`${prefix}${text}`);
-      }
-      return next.slice(-MAX_LOG_LINES);
-    });
-  }, []);
+  /* ───────────────────────── transcript entries ───────────────────────── */
 
-  const finalizeLiveLog = useCallback((speaker: 'You' | 'AI', text: string) => {
-    const livePrefix = `${speaker} (live): `;
-    const finalLine = `${speaker}: ${text}`;
-    setLogs((prev) => {
-      const next = [...prev];
-      const existing = next.findIndex((line) => line.startsWith(livePrefix));
-      if (existing >= 0) {
-        next[existing] = finalLine;
-      } else {
-        next.push(finalLine);
-      }
-      return next.slice(-MAX_LOG_LINES);
-    });
-  }, []);
-
-  const startHumanTranscription = useCallback(async () => {
-    const response = await fetch(resolveHttpUrl('/api/speech/token'));
-    if (!response.ok) {
-      throw new Error(`Speech token error (${response.status})`);
-    }
-
-    const payload = (await response.json()) as { token: string; region: string };
-    const sdkModule = await import('microsoft-cognitiveservices-speech-sdk');
-    const speechsdk = sdkModule.default ?? sdkModule;
-
-    const speechConfig = speechsdk.SpeechConfig.fromAuthorizationToken(
-      payload.token,
-      payload.region
-    );
-    speechConfig.speechRecognitionLanguage = 'en-US';
-    const audioConfig = speechsdk.AudioConfig.fromDefaultMicrophoneInput();
-    const recognizer = new speechsdk.SpeechRecognizer(speechConfig, audioConfig);
-    speechRecognizerRef.current = recognizer;
-
-    recognizer.recognizing = (_sender: unknown, event: any) => {
-      const text = (event?.result?.text || '').trim();
-      if (!text) return;
-      upsertLiveLog('You', text);
-    };
-
-    recognizer.recognized = (_sender: unknown, event: any) => {
-      const text = (event?.result?.text || '').trim();
-      if (!text) return;
-      finalizeLiveLog('You', text);
-      if (scriptedSessionRef.current && scriptedHandlerRef.current) {
-        void scriptedHandlerRef.current(text)
-          .then((responseText) => {
-            const finalText = (responseText || '').trim();
-            if (!finalText) return;
-            finalizeLiveLog('AI', finalText);
-            if (avatarReadyRef.current) {
-              enqueueAvatarSpeech(finalText);
-            }
-          })
-          .catch((error) => {
-            appendLog(`Scripted IVR handler failed: ${String(error)}`);
-          });
-      }
-    };
-
-    recognizer.canceled = (_sender: unknown, event: any) => {
-      appendLog(`Speech canceled: ${event?.errorDetails || 'unknown reason'}`);
-    };
-
-    recognizer.sessionStopped = () => {
-      appendLog('Speech transcription stopped.');
-    };
-
-    await new Promise<void>((resolve, reject) => {
-      recognizer.startContinuousRecognitionAsync(
-        () => resolve(),
-        (error: unknown) => reject(error)
-      );
-    });
-  }, [appendLog, finalizeLiveLog, upsertLiveLog]);
-
-  const stopHumanTranscription = useCallback(() => {
-    const recognizer = speechRecognizerRef.current;
-    if (!recognizer) return;
-    speechRecognizerRef.current = null;
-    recognizer.stopContinuousRecognitionAsync(
-      () => recognizer.close(),
-      () => recognizer.close()
-    );
-  }, []);
-
-  const setAvatarVideoElement = useCallback((element: HTMLVideoElement | null) => {
-    avatarVideoElRef.current = element;
-    if (element && avatarStreamRef.current) {
-      element.srcObject = avatarStreamRef.current;
-      void element.play().catch(() => {});
-    }
-  }, []);
-
-  const startAvatar = useCallback(async () => {
-    const [speechRes, relayRes] = await Promise.all([
-      fetch(resolveHttpUrl('/api/speech/token')),
-      fetch(resolveHttpUrl('/api/speech/avatar-relay-token'))
-    ]);
-    if (!speechRes.ok) throw new Error(`Speech token error (${speechRes.status})`);
-    if (!relayRes.ok) throw new Error(`Avatar relay token error (${relayRes.status})`);
-
-    const speechPayload = (await speechRes.json()) as { token: string; region: string };
-    const relay = (await relayRes.json()) as {
-      Urls?: string[]; urls?: string[]; Username?: string; username?: string; Password?: string; password?: string;
-    };
-
-    const sdkModule = await import('microsoft-cognitiveservices-speech-sdk');
-    const speechsdk = sdkModule.default ?? sdkModule;
-
-    const speechConfig = speechsdk.SpeechConfig.fromAuthorizationToken(
-      speechPayload.token,
-      speechPayload.region
-    );
-    const avatarVideoFormat = new speechsdk.AvatarVideoFormat();
-    const avatarConfig = new speechsdk.AvatarConfig('meg', 'business', avatarVideoFormat);
-    const avatarSynth = new speechsdk.AvatarSynthesizer(speechConfig, avatarConfig);
-
-    const urls = relay.Urls ?? relay.urls ?? [];
-    const username = relay.Username ?? relay.username;
-    const credential = relay.Password ?? relay.password;
-    if (!urls.length) {
-      throw new Error('Avatar relay token missing ICE urls.');
-    }
-    const peer = new RTCPeerConnection({
-      iceServers: [{ urls, username, credential }]
-    });
-    peer.addTransceiver('video', { direction: 'recvonly' });
-    peer.addTransceiver('audio', { direction: 'recvonly' });
-
-    peer.ontrack = (event) => {
-      if (event.track?.kind === 'audio') {
-        avatarHasAudioTrackRef.current = true;
-      }
-      const stream = event.streams?.[0];
-      if (!stream) return;
-      avatarStreamRef.current = stream;
-      const video = avatarVideoElRef.current;
-      if (!video) return;
-      video.srcObject = stream;
-      void video.play().catch(() => {});
-    };
-
-    await avatarSynth.startAvatarAsync(peer);
-    avatarPcRef.current = peer;
-    avatarSynthRef.current = avatarSynth;
-    setAvatarReadyState(true);
-    appendLog('Avatar connected.');
-  }, [appendLog, setAvatarReadyState]);
-
-  const stopAvatar = useCallback(() => {
-    setAvatarReadyState(false);
-    avatarSpeakQueueRef.current = Promise.resolve();
-    avatarHasAudioTrackRef.current = false;
-
-    const synth = avatarSynthRef.current;
-    avatarSynthRef.current = null;
-    if (synth) {
-      if (typeof synth.stopAvatarAsync === 'function') {
-        void synth.stopAvatarAsync().catch(() => {});
-      }
-      if (typeof synth.close === 'function') {
-        void synth.close().catch(() => {});
-      }
-    }
-
-    const peer = avatarPcRef.current;
-    avatarPcRef.current = null;
-    if (peer) {
-      peer.getSenders().forEach((sender) => sender.track?.stop());
-      peer.getReceivers().forEach((receiver) => receiver.track?.stop());
-      peer.close();
-    }
-    avatarStreamRef.current = null;
-    if (avatarVideoElRef.current) {
-      avatarVideoElRef.current.srcObject = null;
-    }
-  }, [setAvatarReadyState]);
-
-  const enqueueAvatarSpeech = useCallback((text: string) => {
-    const synth = avatarSynthRef.current;
-    if (!synth || !text.trim()) return;
-    avatarSpeakQueueRef.current = avatarSpeakQueueRef.current
-      .then(
-        () => synth.speakTextAsync(text).then(() => undefined)
-      )
-      .catch((error) => {
-        appendLog(`Avatar speak failed: ${String(error)}`);
+  const upsertEntry = useCallback(
+    (id: string, role: TranscriptEntry['role'], update: (entry: TranscriptEntry) => TranscriptEntry) => {
+      setEntries((prev) => {
+        const index = prev.findIndex((entry) => entry.id === id);
+        if (index >= 0) {
+          const next = [...prev];
+          next[index] = update(prev[index]);
+          return next;
+        }
+        return [...prev, update({ id, role, text: '', state: 'live' })].slice(-MAX_ENTRIES);
       });
-  }, [appendLog]);
+    },
+    []
+  );
 
-  const playPcm16 = useCallback((base64Audio: string) => {
+  const removeEntry = useCallback((id: string) => {
+    setEntries((prev) => prev.filter((entry) => entry.id !== id));
+  }, []);
+
+  const addEvent = useCallback((text: string) => {
+    setEntries((prev) =>
+      [...prev, { id: `e:${Date.now()}:${Math.random()}`, role: 'event' as const, text, state: 'final' as const }].slice(
+        -MAX_ENTRIES
+      )
+    );
+  }, []);
+
+  /* ───────────────────────── assistant playback ───────────────────────── */
+
+  const playPcm16 = useCallback((base64Audio: string, itemId?: string) => {
     const context = audioCtxRef.current;
     if (!context) return;
+    // Audio still in flight for a reply the caller already interrupted.
+    if (itemId && interruptedItemsRef.current.has(itemId)) return;
+
+    if (itemId && itemId !== playItemIdRef.current) {
+      playItemIdRef.current = itemId;
+      itemChunksRef.current = [];
+    }
 
     const bytes = fromBase64(base64Audio);
-    const sampleCount = bytes.byteLength / 2;
+    const sampleCount = Math.floor(bytes.byteLength / 2);
+    if (!sampleCount) return;
     const buffer = context.createBuffer(1, sampleCount, context.sampleRate);
     const channel = buffer.getChannelData(0);
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-
     for (let index = 0; index < sampleCount; index += 1) {
       channel[index] = view.getInt16(index * 2, true) / 0x8000;
     }
@@ -288,269 +143,343 @@ export function useRealtimeIvr() {
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(context.destination);
-
     if (playCursorRef.current < context.currentTime) {
       playCursorRef.current = context.currentTime;
     }
-    source.start(playCursorRef.current);
+    const start = playCursorRef.current;
+    source.start(start);
     playCursorRef.current += buffer.duration;
+
+    activeSourcesRef.current.add(source);
+    itemChunksRef.current.push({ source, start, duration: buffer.duration });
+    setAssistantSpeaking(true);
+    source.onended = () => {
+      activeSourcesRef.current.delete(source);
+      if (activeSourcesRef.current.size === 0) setAssistantSpeaking(false);
+    };
   }, []);
+
+  /** Stop the reply now; returns what was heard of it, or null if nothing was playing. */
+  const stopPlayback = useCallback((): { itemId: string; playedMs: number } | null => {
+    const context = audioCtxRef.current;
+    const itemId = playItemIdRef.current;
+    const wasPlaying = Boolean(context && playCursorRef.current > context.currentTime + 0.02);
+
+    let playedMs = 0;
+    if (context) {
+      const now = context.currentTime;
+      for (const chunk of itemChunksRef.current) {
+        playedMs += Math.max(0, Math.min(now - chunk.start, chunk.duration)) * 1000;
+      }
+      playCursorRef.current = now;
+    }
+    activeSourcesRef.current.forEach((source) => {
+      try {
+        source.stop();
+      } catch {
+        // already stopped
+      }
+    });
+    activeSourcesRef.current.clear();
+    itemChunksRef.current = [];
+    playItemIdRef.current = null;
+    setAssistantSpeaking(false);
+
+    if (!wasPlaying || !itemId) return null;
+    interruptedItemsRef.current.add(itemId);
+    return { itemId, playedMs: Math.round(playedMs) };
+  }, []);
+
+  /* ───────────────────────── microphone ───────────────────────── */
+
+  const sendFrame = useCallback((frame: Float32Array) => {
+    const socket = wsRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    const payload: ClientMessage = { type: 'input_audio', audio: toBase64(floatToPcm16(frame)) };
+    socket.send(JSON.stringify(payload));
+  }, []);
+
+  const handleMicFrame = useCallback(
+    (input: Float32Array) => {
+      const context = audioCtxRef.current;
+      if (!context) return;
+      const assistantPlaying = playCursorRef.current > context.currentTime + 0.05;
+
+      if (!assistantPlaying) {
+        gateOpenRef.current = false;
+        loudFramesRef.current = 0;
+        prerollRef.current = [];
+        sendFrame(input);
+        return;
+      }
+
+      const loud = rmsLevel(input) >= BARGE_IN_RMS;
+      if (gateOpenRef.current) {
+        sendFrame(input);
+        quietFramesRef.current = loud ? 0 : quietFramesRef.current + 1;
+        if (quietFramesRef.current >= GATE_HOLD_FRAMES) gateOpenRef.current = false;
+        return;
+      }
+
+      // The frame buffer is reused by the browser, so keep a copy.
+      prerollRef.current.push(new Float32Array(input));
+      if (prerollRef.current.length > PREROLL_FRAMES) prerollRef.current.shift();
+      loudFramesRef.current = loud ? loudFramesRef.current + 1 : 0;
+
+      if (loudFramesRef.current >= BARGE_IN_FRAMES) {
+        // The caller is talking over the assistant: let it through, starting
+        // a little before the moment it was detected.
+        gateOpenRef.current = true;
+        quietFramesRef.current = 0;
+        prerollRef.current.forEach(sendFrame);
+        prerollRef.current = [];
+        return;
+      }
+      // Keep the line "open" with silence instead of the speaker echo.
+      sendFrame(new Float32Array(input.length));
+    },
+    [sendFrame]
+  );
+
+  /* ───────────────────────── session ───────────────────────── */
+
+  const teardownAudio = useCallback(() => {
+    stopPlayback();
+    processorNodeRef.current?.disconnect();
+    sourceNodeRef.current?.disconnect();
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    void audioCtxRef.current?.close().catch(() => undefined);
+    processorNodeRef.current = null;
+    sourceNodeRef.current = null;
+    mediaStreamRef.current = null;
+    audioCtxRef.current = null;
+    playCursorRef.current = 0;
+    interruptedItemsRef.current.clear();
+    gateOpenRef.current = false;
+    prerollRef.current = [];
+  }, [stopPlayback]);
+
+  const handleServerMessage = useCallback(
+    (message: ServerMessage) => {
+      switch (message.type) {
+        case 'output_audio':
+          playPcm16(message.audio, message.itemId);
+          return;
+
+        case 'output_text': {
+          const id = `a:${message.itemId || 'current'}`;
+          upsertEntry(id, 'assistant', (entry) => ({ ...entry, text: entry.text + message.text }));
+          return;
+        }
+
+        case 'output_text_done':
+          setEntries((prev) =>
+            prev.map((entry) =>
+              entry.role === 'assistant' && entry.state === 'live' ? { ...entry, state: 'final' } : entry
+            )
+          );
+          return;
+
+        case 'caller_speech_started': {
+          const cut = stopPlayback();
+          if (cut) {
+            const socket = wsRef.current;
+            if (socket && socket.readyState === WebSocket.OPEN) {
+              const payload: ClientMessage = { type: 'playback_interrupted', ...cut };
+              socket.send(JSON.stringify(payload));
+            }
+            upsertEntry(`a:${cut.itemId}`, 'assistant', (entry) => ({ ...entry, state: 'interrupted' }));
+          }
+          // Placeholder so the caller's words appear before the reply to them.
+          upsertEntry(`c:${message.itemId || Date.now()}`, 'caller', (entry) => entry);
+          return;
+        }
+
+        case 'input_transcript_delta':
+          upsertEntry(`c:${message.itemId || 'current'}`, 'caller', (entry) => ({
+            ...entry,
+            text: entry.text + message.text
+          }));
+          return;
+
+        case 'input_transcript': {
+          const id = `c:${message.itemId || Date.now()}`;
+          if (!message.text.trim()) {
+            removeEntry(id); // noise, not words
+            return;
+          }
+          upsertEntry(id, 'caller', (entry) => ({ ...entry, text: message.text.trim(), state: 'final' }));
+          return;
+        }
+
+        case 'input_transcript_failed':
+          upsertEntry(`c:${message.itemId || Date.now()}`, 'caller', (entry) => ({
+            ...entry,
+            text: entry.text || '(speech not transcribed — the assistant still heard it)',
+            state: 'final'
+          }));
+          return;
+
+        case 'tool_call':
+          addEvent(`${TOOL_LABELS[message.name] || message.name}…`);
+          return;
+
+        case 'tool_result':
+          toolResultIdRef.current += 1;
+          setToolResults((prev) =>
+            [...prev, { id: toolResultIdRef.current, name: message.name, result: message.result }].slice(-20)
+          );
+          return;
+
+        case 'escalated':
+          addEvent(
+            `Staff member requested (${message.status}). Reference ${message.escalationId.slice(0, 8)} — see the Escalation Console.`
+          );
+          return;
+
+        case 'escalation_failed':
+          addEvent(`Could not request a staff member: ${message.text}`);
+          return;
+
+        case 'error':
+          addEvent(`Error: ${message.text}`);
+          return;
+
+        default:
+          return;
+      }
+    },
+    [addEvent, playPcm16, removeEntry, stopPlayback, upsertEntry]
+  );
 
   const start = useCallback(
     async (domainId: string) => {
-      if (status !== 'idle') {
-        appendLog('Session is already running.');
-        return;
-      }
+      if (status !== 'idle') return;
       if (!domainId.trim()) {
-        appendLog('Select a domain before starting IVR.');
+        addEvent('Select a domain before starting.');
         return;
       }
 
       setStatus('connecting');
-      const socket = new WebSocket(resolveWsUrl(domainId));
+      setToolResults([]);
+      let mediaStream: MediaStream;
+      try {
+        // Ask for the microphone first, so a denied permission does not open a session.
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+      } catch (error) {
+        addEvent(`Microphone not available: ${String(error)}`);
+        setStatus('idle');
+        return;
+      }
+      mediaStreamRef.current = mediaStream;
+
+      let ticket: string;
+      try {
+        ticket = await websocketTicket('ivr_test');
+      } catch (error) {
+        addEvent(`Not allowed to start a test call: ${String(error)}`);
+        mediaStream.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        setStatus('idle');
+        return;
+      }
+      const socket = new WebSocket(withTicket(resolveWsUrl(domainId), ticket));
       wsRef.current = socket;
 
-      socket.onopen = async () => {
+      socket.onopen = () => {
         try {
           const audioContext = new AudioContext({ sampleRate: SAMPLE_RATE });
           audioCtxRef.current = audioContext;
           playCursorRef.current = audioContext.currentTime;
 
-          const mediaStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            }
-          });
-          mediaStreamRef.current = mediaStream;
-
           const sourceNode = audioContext.createMediaStreamSource(mediaStream);
           sourceNodeRef.current = sourceNode;
-
-          const processorNode = audioContext.createScriptProcessor(1024, 1, 1);
+          const processorNode = audioContext.createScriptProcessor(FRAME_SIZE, 1, 1);
           processorNodeRef.current = processorNode;
-
-          processorNode.onaudioprocess = (event) => {
-            const websocket = wsRef.current;
-            if (!websocket || websocket.readyState !== WebSocket.OPEN) return;
-            const context = audioCtxRef.current;
-            if (!context) return;
-
-            // Prevent echo/feedback frames from cancelling assistant speech mid-sentence.
-            if (playCursorRef.current > context.currentTime + ASSISTANT_PLAYBACK_GUARD_SECONDS) {
-              silentFrameCountRef.current = 0;
-              return;
-            }
-
-            const input = event.inputBuffer.getChannelData(0);
-            const isSilent = rmsLevel(input) < SILENCE_RMS_THRESHOLD;
-            if (isSilent) {
-              silentFrameCountRef.current += 1;
-              // Send periodic low-energy frames so server VAD can detect end-of-turn quickly.
-              if (silentFrameCountRef.current % SILENCE_KEEPALIVE_INTERVAL !== 0) return;
-            } else {
-              silentFrameCountRef.current = 0;
-            }
-
-            const payload: ClientMessage = {
-              type: 'input_audio',
-              audio: toBase64(floatToPcm16(input))
-            };
-            websocket.send(JSON.stringify(payload));
-          };
-
+          processorNode.onaudioprocess = (event) => handleMicFrame(event.inputBuffer.getChannelData(0));
           sourceNode.connect(processorNode);
           processorNode.connect(audioContext.destination);
-          await startHumanTranscription();
-          if (AVATAR_ENABLED) {
-            try {
-              await startAvatar();
-            } catch (error) {
-              appendLog(`Avatar init failed: ${String(error)}`);
-              setAvatarReady(false);
-            }
-          } else {
-            setAvatarReady(false);
-          }
 
           setStatus('connected');
-          appendLog(`Connected to domain '${domainId}'. Mic + transcription started.`);
+          addEvent('Call connected. Speak any time — you can interrupt the assistant.');
         } catch (error) {
-          appendLog(`Audio init failed: ${String(error)}`);
-          stopHumanTranscription();
-          setStatus('idle');
+          addEvent(`Audio init failed: ${String(error)}`);
+          socket.close();
         }
       };
 
       socket.onmessage = (event) => {
-        const message = JSON.parse(event.data) as ServerMessage;
-        if (message.type === 'output_audio') {
-          // Fallback: if avatar has no audio track, play realtime audio directly.
-          if (!avatarReadyRef.current || !avatarHasAudioTrackRef.current) {
-            playPcm16(message.audio);
-          }
-        } else if (message.type === 'output_text') {
-          aiLiveTextRef.current += message.text;
-          upsertLiveLog('AI', aiLiveTextRef.current);
-        } else if (message.type === 'escalated') {
-          appendLog(
-            `Escalated to a human agent (${message.status}). Reference ${message.escalationId.slice(0, 8)}.`
-          );
-        } else if (message.type === 'escalation_failed') {
-          appendLog(`Escalation failed: ${message.text}`);
-        } else if (message.type === 'output_text_done') {
-          const finalText = aiLiveTextRef.current.trim();
-          if (finalText) {
-            finalizeLiveLog('AI', finalText);
-            if (avatarReadyRef.current) {
-              enqueueAvatarSpeech(finalText);
-            }
-          }
-          aiLiveTextRef.current = '';
+        try {
+          handleServerMessage(JSON.parse(event.data) as ServerMessage);
+        } catch {
+          // ignore malformed frames
         }
       };
 
-      socket.onerror = () => {
-        appendLog('WebSocket error.');
-      };
+      socket.onerror = () => addEvent('Connection error.');
 
       socket.onclose = () => {
-        stopHumanTranscription();
-        if (AVATAR_ENABLED) {
-          stopAvatar();
+        if (wsRef.current === socket) {
+          wsRef.current = null;
+          teardownAudio();
+          setStatus('idle');
+          addEvent('Call ended.');
         }
-        appendLog('Connection closed.');
-        setStatus('idle');
-        wsRef.current = null;
       };
     },
-    [
-      appendLog,
-      enqueueAvatarSpeech,
-      finalizeLiveLog,
-      playPcm16,
-      startAvatar,
-      startHumanTranscription,
-      status,
-      stopAvatar,
-      stopHumanTranscription,
-      upsertLiveLog
-    ]
-  );
-
-  const startScriptedSession = useCallback(
-    async (
-      sessionLabel: string,
-      handler: (utterance: string) => Promise<string | void>,
-      initialPrompt?: string
-    ) => {
-      if (status !== 'idle') {
-        appendLog('Session is already running.');
-        return;
-      }
-
-      scriptedSessionRef.current = true;
-      scriptedHandlerRef.current = handler;
-      setStatus('connecting');
-
-      try {
-        await startHumanTranscription();
-        if (AVATAR_ENABLED) {
-          try {
-            await startAvatar();
-          } catch (error) {
-            appendLog(`Avatar init failed: ${String(error)}`);
-            setAvatarReady(false);
-          }
-        } else {
-          setAvatarReady(false);
-        }
-
-        setStatus('connected');
-        appendLog(`Connected to guided domain '${sessionLabel}'. Mic + transcription started.`);
-        const welcomeText = (initialPrompt || '').trim();
-        if (welcomeText) {
-          finalizeLiveLog('AI', welcomeText);
-          if (avatarReadyRef.current) {
-            enqueueAvatarSpeech(welcomeText);
-          }
-        }
-      } catch (error) {
-        appendLog(`Scripted session init failed: ${String(error)}`);
-        scriptedSessionRef.current = false;
-        scriptedHandlerRef.current = null;
-        stopHumanTranscription();
-        setStatus('idle');
-      }
-    },
-    [
-      appendLog,
-      enqueueAvatarSpeech,
-      finalizeLiveLog,
-      startAvatar,
-      startHumanTranscription,
-      status,
-      stopHumanTranscription
-    ]
+    [addEvent, handleMicFrame, handleServerMessage, status, teardownAudio]
   );
 
   const stop = useCallback(() => {
-    processorNodeRef.current?.disconnect();
-    sourceNodeRef.current?.disconnect();
-    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
-    audioCtxRef.current?.close();
-    wsRef.current?.close();
-    stopHumanTranscription();
-    if (AVATAR_ENABLED) {
-      stopAvatar();
-    }
-
-    processorNodeRef.current = null;
-    sourceNodeRef.current = null;
-    mediaStreamRef.current = null;
-    audioCtxRef.current = null;
+    const socket = wsRef.current;
     wsRef.current = null;
-    playCursorRef.current = 0;
-    silentFrameCountRef.current = 0;
-    aiLiveTextRef.current = '';
-    scriptedSessionRef.current = false;
-    scriptedHandlerRef.current = null;
+    if (socket) {
+      socket.close();
+      addEvent('Call ended.');
+    }
+    teardownAudio();
     setStatus('idle');
-    appendLog('Stopped.');
-  }, [appendLog, stopAvatar, stopHumanTranscription]);
+  }, [addEvent, teardownAudio]);
 
-  const clearLogs = useCallback(() => setLogs([]), []);
+  const clearLogs = useCallback(() => {
+    setEntries([]);
+    setToolResults([]);
+  }, []);
 
-  /** Hand the live browser session to a human agent. */
+  /** Ask for a human agent for this session ("Talk to a human" button). */
   const escalate = useCallback(
     (reason?: string) => {
       const socket = wsRef.current;
       if (!socket || socket.readyState !== WebSocket.OPEN) {
-        appendLog('Start a session before requesting an agent.');
+        addEvent('Start a call before requesting a staff member.');
         return;
       }
-      socket.send(
-        JSON.stringify({
-          type: 'escalate',
-          reason: reason || 'Caller requested a human agent'
-        })
-      );
-      appendLog('Requesting a human agent...');
+      const payload: ClientMessage = { type: 'escalate', reason: reason || 'Caller requested a human agent' };
+      socket.send(JSON.stringify(payload));
     },
-    [appendLog]
+    [addEvent]
+  );
+
+  /** Plain text lines, for simple log views. */
+  const logs = useMemo(
+    () =>
+      entries.map((entry) =>
+        entry.role === 'caller' ? `You: ${entry.text}` : entry.role === 'assistant' ? `AI: ${entry.text}` : entry.text
+      ),
+    [entries]
   );
 
   return {
     status,
+    entries,
     logs,
-    avatarReady,
-    setAvatarVideoElement,
+    toolResults,
+    assistantSpeaking,
     start,
-    startScriptedSession,
-    escalate,
     stop,
+    escalate,
     clearLogs
   };
 }

@@ -1,4 +1,6 @@
-import { NestFactory } from '@nestjs/core';
+// Must stay the first import: Application Insights instruments modules as they load.
+import './instrument';
+import { HttpAdapterHost, NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { AppModule } from './app.module';
@@ -6,16 +8,32 @@ import { RealtimeService } from './modules/realtime/realtime.service';
 import { TelephonyBridgeService } from './modules/telephony/telephony-bridge.service';
 import { EscalationEventsService } from './modules/escalations/escalation-events.service';
 import { EscalationsService } from './modules/escalations/escalations.service';
+import { EscalationDetectorService } from './modules/escalations/escalation-detector.service';
 import {
+  AssistantPlayback,
   ESCALATE_TO_HUMAN_TOOL,
   RealtimeToolRunner,
   buildAzureRealtimeConnection,
   buildResponseCreate,
   buildSessionUpdate,
   classifyRealtimeEvent,
+  buildInstructionsUpdate,
+  followUpInstructions,
+  turnDetectionFor,
 } from './modules/realtime/azure-realtime';
-import { transcriptionLanguageHint } from './modules/realtime/language-policy';
+import {
+  CallLanguageState,
+  languageReminder,
+  replyLanguageDirective,
+  transcriptionLanguageHint,
+} from './modules/realtime/language-policy';
 import { HospitalToolsService } from './modules/hospital/hospital-tools.service';
+import { AuthService } from './modules/auth/auth.service';
+import type { Permission } from './modules/auth/permissions';
+import { requestContextMiddleware } from './common/request-context';
+import { corsOriginCheck, securityHeaders } from './common/http-security';
+import { JsonLogger, TelemetryService, useJsonLogs } from './common/telemetry';
+import { TelemetryExceptionFilter } from './common/health.controller';
 
 const { WebSocket, WebSocketServer } = require('ws');
 
@@ -51,7 +69,7 @@ function safeClose(ws: any, code?: number, reason?: string): void {
 }
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create(AppModule, useJsonLogs() ? { logger: new JsonLogger() } : {});
   const port = Number(process.env.PORT || 8010);
   const host = process.env.HOST || '0.0.0.0';
   app.setGlobalPrefix('api');
@@ -62,17 +80,30 @@ async function bootstrap() {
       forbidNonWhitelisted: true,
     }),
   );
+  // Same-origin by default (the backend serves the admin app). Other origins
+  // must be listed in CORS_ALLOWED_ORIGINS.
   app.enableCors({
-    origin: true,
+    origin: corsOriginCheck(),
     credentials: true,
   });
+  app.use(securityHeaders);
+  app.use(requestContextMiddleware);
+  app.useGlobalFilters(new TelemetryExceptionFilter(app.get(HttpAdapterHost).httpAdapter, app.get(TelemetryService)));
 
   const realtimeService = app.get(RealtimeService);
   const telephonyBridge = app.get(TelephonyBridgeService);
   const escalationEvents = app.get(EscalationEventsService);
   const escalationsService = app.get(EscalationsService);
   const hospitalTools = app.get(HospitalToolsService);
+  const escalationDetector = app.get(EscalationDetectorService);
+  const auth = app.get(AuthService);
   const httpServer = app.getHttpServer();
+
+  /** Staff websockets need a one-time ticket from POST /api/auth/ws-ticket. */
+  const STAFF_SOCKETS: Record<string, { purpose: string; permissions: Permission[] }> = {
+    [WS_PATH_STUDIO]: { purpose: 'ivr_test', permissions: ['ivr_test:use'] },
+    [WS_PATH_AGENT_DESK]: { purpose: 'agent_desk', permissions: ['escalations:read'] },
+  };
 
   const studioWss = new WebSocketServer({ noServer: true });
   const agentDeskWss = new WebSocketServer({ noServer: true });
@@ -102,9 +133,31 @@ async function bootstrap() {
       return;
     }
 
-    target.handleUpgrade(request, socket, head, (ws: any) => {
-      target.emit('connection', ws, request);
-    });
+    const staff = STAFF_SOCKETS[pathname];
+    const accept = (principal?: unknown) =>
+      target.handleUpgrade(request, socket, head, (ws: any) => {
+        request.principal = principal;
+        target.emit('connection', ws, request);
+      });
+
+    if (!staff) {
+      // Twilio media stream: authenticated by the signed stream token that the
+      // (signature-checked) incoming-call webhook put in the TwiML.
+      accept();
+      return;
+    }
+
+    void auth
+      .consumeWsTicket(url.searchParams.get('ticket'), staff.purpose, staff.permissions)
+      .then((principal) => {
+        if (!principal) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        accept(principal);
+      })
+      .catch(() => socket.destroy());
   });
 
   /* ───────────────────────── Browser IVR studio ───────────────────────── */
@@ -115,6 +168,11 @@ async function bootstrap() {
     const domainCode = (url.searchParams.get('domain') || 'general').trim().toLowerCase();
     let realtimeWs: any = null;
     let assistantText = '';
+    let conversationId: string | null = null;
+    let languageState: CallLanguageState | null = null;
+    // 24 kHz PCM16 = 48 bytes per millisecond of speech.
+    const playback = new AssistantPlayback(48);
+    const signals = { fallbackStreak: 0, turnCount: 0, fallbackMessage: '' };
 
     // ── CRITICAL: Add error handler on client ws immediately ──
     // Without this, any error on the client WebSocket (e.g., invalid close
@@ -125,8 +183,31 @@ async function bootstrap() {
       safeClose(realtimeWs);
     });
 
+    /** One escalation per conversation; the service returns the open one on repeats. */
+    const raiseEscalation = async (input: {
+      reason: string;
+      priority?: string;
+      summary?: string;
+      skillGroup?: string;
+    }) => {
+      const escalation = await escalationsService.create({
+        conversationId: conversationId!,
+        escalationReason: input.reason.slice(0, 255),
+        priority: ['low', 'normal', 'high', 'urgent'].includes(String(input.priority))
+          ? (input.priority as any)
+          : 'high',
+        channel: 'queue',
+        skillGroup: input.skillGroup,
+        contextSummary: input.summary,
+      });
+      safeSend(ws, { type: 'escalated', escalationId: escalation.escalationId, status: escalation.status });
+      return escalation;
+    };
+
     try {
       const started = await realtimeService.startSession(clientId, { domainCode });
+      conversationId = started.session.conversationId;
+      signals.fallbackMessage = started.fallbackMessage;
       const { url: realtimeUrl, headers } = buildAzureRealtimeConnection();
 
       // Hospital domains get the booking tools; every domain can escalate.
@@ -140,13 +221,23 @@ async function bootstrap() {
       const tools = hospitalLine
         ? [...hospitalTools.definitions(), ESCALATE_TO_HUMAN_TOOL]
         : [ESCALATE_TO_HUMAN_TOOL];
-      const instructions = [
+      const directory = hospitalLine
+        ? await hospitalTools.directoryContext(started.organizationName)
+        : { instructions: '', vocabulary: '' };
+      const baseInstructions = [
         started.instructions,
         hospitalLine ? hospitalTools.instructions() : '',
+        directory.instructions,
         'When the caller asks for a person or you cannot help, call escalate_to_human.',
+        languageReminder(),
       ]
         .filter(Boolean)
         .join(' ');
+      // English until the caller clearly speaks Tamil (see CallLanguageState).
+      const callLanguage = new CallLanguageState(started.defaultLanguage, started.supportedLanguages);
+      languageState = callLanguage;
+      let instructions = `${baseInstructions} ${replyLanguageDirective(callLanguage.current)}`;
+      const vocabulary = directory.vocabulary;
 
       realtimeWs = new WebSocket(realtimeUrl, {
         headers,
@@ -158,19 +249,23 @@ async function bootstrap() {
           // Lets the browser show what the assistant is doing.
           safeSend(ws, { type: 'tool_call', name });
           if (name !== ESCALATE_TO_HUMAN_TOOL.name) {
-            return hospitalTools.execute(clientId, name, args);
+            const result = await hospitalTools.execute(clientId, name, args);
+            safeSend(ws, { type: 'tool_result', name, result });
+            return result;
           }
-          const escalation = await escalationsService.create({
-            conversationId: started.session.conversationId,
-            escalationReason: String(args.reason || 'Assistant requested human handover').slice(0, 255),
-            priority: ['low', 'normal', 'high', 'urgent'].includes(args.priority) ? args.priority : 'high',
-            channel: 'queue',
-            contextSummary: args.summary,
+          const escalation = await raiseEscalation({
+            reason: String(args.reason || 'Assistant requested human handover'),
+            priority: args.priority,
+            summary: args.summary,
           });
-          safeSend(ws, { type: 'escalated', escalationId: escalation.escalationId, status: escalation.status });
-          return { status: escalation.status, message: 'A staff member will join or call back shortly.' };
+          return {
+            status: escalation.status,
+            message:
+              'A staff member has been notified and will call the caller back shortly. Tell the caller this.',
+          };
         },
         (name, error) => console.error(`Tool ${name} failed [${clientId}]:`, error),
+        () => followUpInstructions(instructions, callLanguage.current),
       );
 
       // ── CRITICAL: Attach error handler IMMEDIATELY after creating the
@@ -197,8 +292,9 @@ async function bootstrap() {
               voice: started.voice,
               instructions,
               tools,
-              turnDetection: { threshold: 0.58, silenceDurationMs: 150, prefixPaddingMs: 120 },
+              turnDetection: turnDetectionFor('browser'),
               transcriptionLanguage: transcriptionLanguageHint(started.supportedLanguages),
+              transcriptionPrompt: vocabulary,
             }),
           ),
         );
@@ -212,21 +308,65 @@ async function bootstrap() {
 
           if (kind === 'assistant_text' && message.delta) {
             assistantText += message.delta;
-            safeSend(ws, { type: 'output_text', text: message.delta });
+            safeSend(ws, { type: 'output_text', text: message.delta, itemId: message.item_id });
             return;
           }
 
           if (kind === 'assistant_audio' && message.delta) {
-            safeSend(ws, { type: 'output_audio', audio: message.delta });
+            playback.onAudioDelta(message.item_id, message.delta);
+            safeSend(ws, { type: 'output_audio', audio: message.delta, itemId: message.item_id });
             return;
           }
 
-          if (kind === 'caller_transcript' && message.transcript) {
+          if (kind === 'caller_speech_started') {
+            // Barge-in: the service has already cancelled its reply; the
+            // browser stops playback and reports how much was heard.
+            toolRunner.onCallerInterrupted();
+            safeSend(ws, { type: 'caller_speech_started', itemId: message.item_id });
+            return;
+          }
+
+          if (kind === 'caller_transcript_delta' && message.delta) {
+            safeSend(ws, { type: 'input_transcript_delta', text: String(message.delta), itemId: message.item_id });
+            return;
+          }
+
+          if (kind === 'caller_transcript_failed') {
+            console.warn(`Caller transcription failed [${clientId}]:`, message.error?.code || message.error?.message);
+            safeSend(ws, { type: 'input_transcript_failed', itemId: message.item_id });
+            return;
+          }
+
+          if (kind === 'caller_transcript') {
+            const transcript = String(message.transcript || '').trim();
+            if (!transcript) {
+              // Noise rather than words: lets the page drop its placeholder.
+              safeSend(ws, { type: 'input_transcript', text: '', itemId: message.item_id });
+              return;
+            }
             // Keep the browser session transcript in the conversation log so an
             // escalated web chat reaches the agent with the same context a call
             // would have.
-            await realtimeService.recordCallerText(clientId, String(message.transcript));
-            safeSend(ws, { type: 'input_transcript', text: String(message.transcript) });
+            const switched = languageState?.observe(transcript);
+            if (switched?.changed) {
+              instructions = `${baseInstructions} ${replyLanguageDirective(switched.language)}`;
+              safeSend(realtimeWs, buildInstructionsUpdate(instructions));
+              console.log(`Reply language for ${clientId} is now ${switched.language}`);
+            }
+            await realtimeService.recordCallerText(clientId, transcript);
+            safeSend(ws, { type: 'input_transcript', text: transcript, itemId: message.item_id });
+
+            // Same rule-based safety net as phone calls (emergency words,
+            // "talk to a person" in English / Tamil / Hindi, repeated fallbacks).
+            signals.turnCount += 1;
+            const trigger = escalationDetector.evaluate(transcript, signals);
+            if (trigger.shouldEscalate && conversationId) {
+              await raiseEscalation({
+                reason: trigger.reason,
+                priority: trigger.priority,
+                skillGroup: trigger.skillGroup,
+              }).catch((error) => console.error(`Escalation failed [${clientId}]:`, error?.message || error));
+            }
             return;
           }
 
@@ -242,8 +382,12 @@ async function bootstrap() {
 
           if (kind === 'response_done') {
             toolRunner.onResponseDone();
-            if (assistantText.trim()) {
-              await realtimeService.recordAssistantText(clientId, assistantText);
+            const text = assistantText.trim();
+            if (text) {
+              await realtimeService.recordAssistantText(clientId, text);
+              signals.fallbackStreak = escalationDetector.isFallbackReply(text, signals.fallbackMessage)
+                ? signals.fallbackStreak + 1
+                : 0;
             }
             safeSend(ws, { type: 'output_text_done' });
             assistantText = '';
@@ -253,15 +397,16 @@ async function bootstrap() {
           if (kind === 'error') {
             const text = message.error?.message || 'Realtime API returned an error.';
             console.error(`Azure realtime error [${clientId}]:`, text);
-            safeSend(ws, { type: 'output_text', text });
-            safeSend(ws, { type: 'output_text_done' });
+            safeSend(ws, { type: 'error', text });
           }
         } catch (error) {
           console.error('Failed to handle realtime message:', error);
         }
       });
 
-      realtimeWs.on('close', () => {
+      realtimeWs.on('close', (code: number, reason: Buffer) => {
+        console.warn(`Azure realtime closed [${clientId}] code ${code} ${reason?.toString() || ''}`.trim());
+        safeSend(ws, { type: 'error', text: 'The voice service ended the session.' });
         safeClose(ws);
       });
 
@@ -293,28 +438,24 @@ async function bootstrap() {
           return;
         }
 
+        // The browser stopped the reply after the caller interrupted; cut the
+        // model's copy of that reply to what the caller actually heard.
+        if (message.type === 'playback_interrupted') {
+          const truncate = playback.interrupt(Number(message.playedMs) || 0, message.itemId || null);
+          if (truncate) safeSend(realtimeWs, truncate);
+          return;
+        }
+
         // Caller-initiated handover from the browser client ("talk to a human").
         if (message.type === 'escalate') {
-          const session = realtimeService.getSession(clientId);
-          if (!session) {
+          if (!conversationId) {
             safeSend(ws, { type: 'escalation_failed', text: 'No active session to escalate.' });
             return;
           }
-          const escalation = await escalationsService.create({
-            conversationId: session.conversationId,
-            escalationReason: String(message.reason || 'Caller requested a human agent'),
-            priority: 'high',
-            channel: 'queue',
-          });
-          safeSend(ws, {
-            type: 'escalated',
-            escalationId: escalation.escalationId,
-            status: escalation.status,
-          });
+          await raiseEscalation({ reason: String(message.reason || 'Caller requested a human agent') });
         }
       } catch {
-        safeSend(ws, { type: 'output_text', text: 'Invalid websocket message.' });
-        safeSend(ws, { type: 'output_text_done' });
+        safeSend(ws, { type: 'error', text: 'Invalid websocket message.' });
       }
     });
 
@@ -322,6 +463,13 @@ async function bootstrap() {
       safeClose(realtimeWs);
       hospitalTools.endSession(clientId);
       await realtimeService.unregisterClient(clientId);
+      // A caller who leaves before any agent took the request is not waiting
+      // any more; free the agent instead of leaving the claim open forever.
+      if (conversationId) {
+        await escalationsService
+          .abandonIfUnanswered(conversationId, 'Caller left before an agent accepted.')
+          .catch((error) => console.error(`Escalation cleanup failed [${clientId}]:`, error?.message || error));
+      }
     });
   });
 
