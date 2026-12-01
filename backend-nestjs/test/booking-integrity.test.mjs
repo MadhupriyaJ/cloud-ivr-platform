@@ -227,6 +227,139 @@ console.log('OK duplicate refused, follow-up booked, reschedule checked; booking
   console.log('OK new booking needs only the registered mobile; existing records need name or date of birth');
 }
 
+/* 4c. Family members on one mobile */
+{
+  const { isNamedPatient, samePersonName, pickPatientByName } = load('modules/hospital/patient-names.js');
+  assert.equal(isNamedPatient('Lakshmi', 'Lakshmi Ramesh'), true);
+  assert.equal(isNamedPatient('Lakshmi Ramesh', 'Karthik Ramesh'), false, 'a shared family word is not the same person');
+  assert.equal(isNamedPatient('Meena Ramesh', 'Karthik Ramesh'), false);
+  assert.equal(isNamedPatient('Lakshmy Ramesh', 'Lakshmi Ramesh'), true, 'one-letter transcription slip');
+  assert.equal(isNamedPatient('Sampathkumar', 'M. Sampath Kumar'), true, 'run-together words, initials ignored');
+  assert.equal(isNamedPatient('Lakshmi Ramesh Kumar', 'Lakshmi Ramesh'), true, 'caller adds a word');
+  assert.equal(samePersonName('Madhu', 'Madhu Priya'), true);
+  assert.equal(samePersonName('Meena Ramesh', 'Karthik Ramesh'), false);
+  const family = [{ fullName: 'Karthik Ramesh' }, { fullName: 'Lakshmi Ramesh' }];
+  assert.equal(pickPatientByName(family, 'Ramesh').ambiguous, true, 'shared word only: ask the full name');
+  assert.equal(pickPatientByName(family, 'lakshmi').match.fullName, 'Lakshmi Ramesh');
+  assert.deepEqual(pickPatientByName(family, 'Meena'), {}, 'not on this number');
+
+  // Call flow: the son's number; he books for his mother, who is not registered yet.
+  const people = [{ patientId: 'son', patientCode: 'PAT-S', fullName: 'Karthik Ramesh', phoneNumber: '+919876500001', dateOfBirth: null }];
+  const appts = [];
+  const texts = [];
+  let createdPatients = 0;
+  const hms = {
+    findPatientByPhone: async () => people.at(-1),
+    findPatientsByPhone: async () => [...people],
+    createPatient: async (input) => {
+      createdPatients += 1;
+      const row = { patientId: `p${createdPatients}`, patientCode: `PAT-${createdPatients}`, fullName: input.fullName, phoneNumber: input.phoneNumber, dateOfBirth: null };
+      people.push(row);
+      return row;
+    },
+    listUpcomingAppointmentsForPatient: async (id) => appts.filter((row) => row.patientId === id),
+    listDoctors: async () => [{ doctorId: 'dS', doctorName: 'Dr. M. Sampathkumar', departmentId: 'card', departmentName: 'Cardiology' }],
+    // Per person: the mother and the son are different patients.
+    findConflictingAppointment: async (patientId, doctorId, date, time) => {
+      const mine = appts.filter((row) => row.patientId === patientId);
+      const hit = findBookingConflict(mine, { doctorId, date, time }, (row) => ({ doctorId: row.doctorId, date: row.appointmentDate, time: row.appointmentTime }));
+      return hit ? { ...hit.row, sameDoctor: hit.sameDoctor } : null;
+    },
+    createAppointment: async (input) => {
+      const row = { ...input, appointmentId: `x${appts.length + 1}`, appointmentCode: `APT-20261203-FM00${appts.length + 1}0`, doctorName: 'Dr. M. Sampathkumar', departmentName: 'Cardiology' };
+      appts.push(row);
+      return row;
+    },
+  };
+  const sms = { isConfigured: true, send: async (to, body) => (texts.push({ to, body }), { status: 'sent', sid: 'SMf', to }) };
+  const t = new HospitalToolsService({}, sms, {}, fakeAudit(), hms);
+  t.startSession('fam', { conversationId: 'f1', organizationName: 'City Hospital' });
+  assert.equal((await t.execute('fam', 'verify_patient', { phone_number: '9876500001' })).can_book, true);
+
+  const notYet = await t.execute('fam', 'book_appointment', { doctor_id: 'dS', date: '2026-12-03', time: '09:00', patient_name: 'Meena Ramesh' });
+  assert.equal(notYet.patient_not_on_number, true, 'mother is not booked under the son');
+  assert.equal(appts.length, 0);
+
+  const reg = await t.execute('fam', 'register_patient', { full_name: 'Meena Ramesh', phone_number: '9876500001' });
+  assert.equal(reg.registered, true);
+  assert.equal(reg.family_member, true);
+  assert.equal(people.find((p) => p.patientId === 'son').fullName, 'Karthik Ramesh', 'son keeps his own record');
+
+  const mum = await t.execute('fam', 'book_appointment', { doctor_id: 'dS', date: '2026-12-03', time: '09:00', patient_name: 'Meena' });
+  assert.equal(mum.booked, true);
+  assert.equal(appts[0].patientId, 'p1', 'booked for the mother');
+  assert.equal(mum.booked_for, 'Meena');
+  assert.match(texts.at(-1).body, /appointment confirmed for Meena Ramesh with Dr\. M\. Sampathkumar/);
+  assert.equal(texts.at(-1).to, '+919876500001');
+
+  // The son can see the same doctor the same day: different person, not a duplicate.
+  const son = await t.execute('fam', 'book_appointment', { doctor_id: 'dS', date: '2026-12-03', time: '10:00', patient_name: 'Karthik' });
+  assert.equal(son.booked, true);
+  assert.equal(appts[1].patientId, 'son');
+  // ...but the mother twice that day is.
+  assert.equal((await t.execute('fam', 'book_appointment', { doctor_id: 'dS', date: '2026-12-03', time: '11:00', patient_name: 'Meena Ramesh' })).already_booked, true);
+
+  // Two people on the number and no name: ask whose appointment it is.
+  t.startSession('fam2', { conversationId: 'f2', organizationName: 'City Hospital' });
+  await t.execute('fam2', 'verify_patient', { phone_number: '9876500001' });
+  assert.equal((await t.execute('fam2', 'book_appointment', { doctor_id: 'dS', date: '2026-12-10', time: '09:00' })).need_patient_name, true);
+  // Registering someone already on the number does not create a duplicate.
+  assert.equal((await t.execute('fam2', 'register_patient', { full_name: 'Karthik Ramesh', phone_number: '9876500001' })).already_registered, true);
+  assert.equal(createdPatients, 1);
+  // Verifying by name picks the right person; the son hears only his bookings.
+  const sonVerified = await t.execute('fam2', 'verify_patient', { phone_number: '9876500001', full_name: 'Karthik Ramesh' });
+  assert.equal(sonVerified.verified, true);
+  assert.deepEqual(sonVerified.upcoming_appointments.map((row) => row.reference), ['FM0020']);
+  assert.match(t.instructions(), /A family can share one mobile number/);
+
+  // Service: registering another name on a mobile creates a patient, never renames.
+  const { HospitalService } = load('modules/hospital/hospital.service.js');
+  const rows = [{ patientId: 'son', patientCode: 'PAT-S', fullName: 'Karthik Ramesh', phoneNumber: '+919876500001', createdAt: new Date(1) }];
+  const repo = {
+    createQueryBuilder: () => ({ where() { return this; }, orderBy() { return this; }, getMany: async () => [...rows] }),
+    create: (value) => ({ ...value }),
+    merge: (target, value) => Object.assign(target, value),
+    save: async (value) => (rows.includes(value) ? value : (rows.push({ patientId: `new${rows.length}`, ...value }), rows.at(-1))),
+  };
+  const service = Object.create(HospitalService.prototype);
+  service.patientRepository = repo;
+  const mother = await service.createPatient({ fullName: 'Meena Ramesh', phoneNumber: '98765 00001' });
+  assert.notEqual(mother.patientId, 'son');
+  assert.equal(rows.length, 2, 'new patient on the same mobile');
+  assert.equal(rows[0].fullName, 'Karthik Ramesh', 'son not renamed');
+  const sameAgain = await service.createPatient({ fullName: 'Karthik Ramesh', phoneNumber: '9876500001' });
+  assert.equal(sameAgain.patientId, 'son', 'same person reuses the record');
+  assert.equal(rows.length, 2);
+  console.log('OK family members share a mobile: booked per person, never renamed, duplicates per person');
+
+  // Confirmation gate (live calls report caller turns): replay of test 5, where the
+  // model registered the mother and booked in one breath without a read back.
+  const g = new HospitalToolsService({}, sms, {}, fakeAudit(), hms);
+  g.startSession('gate', { conversationId: 'g1', organizationName: 'City Hospital' });
+  g.noteCallerTurn('gate'); // "9123456780"
+  await g.execute('gate', 'verify_patient', { phone_number: '9876500001' });
+  g.noteCallerTurn('gate'); // "yes, register her"
+  await g.execute('gate', 'register_patient', { full_name: 'Devi Ramesh', phone_number: '9876500001' });
+  const before = appts.length;
+  const ask = await g.execute('gate', 'book_appointment', { doctor_id: 'dS', date: '2026-12-15', time: '09:00', patient_name: 'Devi' });
+  assert.equal(ask.needs_confirmation, true, 'nothing booked without a read back');
+  assert.deepEqual(ask.read_back, { patient: 'Devi', doctor: 'Dr. M. Sampathkumar', department: 'Cardiology', date: '2026-12-15', time: '09:00' });
+  const again = await g.execute('gate', 'book_appointment', { doctor_id: 'dS', date: '2026-12-15', time: '09:00', patient_name: 'Devi' });
+  assert.equal(again.needs_confirmation, true, 'repeating in the same turn is not a yes');
+  assert.equal(appts.length, before);
+  g.noteCallerTurn('gate'); // "No, make it 10"
+  const changed = await g.execute('gate', 'book_appointment', { doctor_id: 'dS', date: '2026-12-15', time: '10:00', patient_name: 'Devi' });
+  assert.equal(changed.needs_confirmation, true, 'new details need their own read back');
+  g.noteCallerTurn('gate'); // "Yes"
+  const done = await g.execute('gate', 'book_appointment', { doctor_id: 'dS', date: '2026-12-15', time: '10:00', patient_name: 'Devi' });
+  assert.equal(done.booked, true);
+  assert.equal(appts.length, before + 1);
+  // Duplicates are refused straight away, without asking the caller to confirm first.
+  g.noteCallerTurn('gate');
+  assert.equal((await g.execute('gate', 'book_appointment', { doctor_id: 'dS', date: '2026-12-15', time: '11:00', patient_name: 'Devi' })).already_booked, true);
+  console.log('OK booking only after the caller heard the details and said yes in a later turn');
+}
+
 /* 5. Doctor import never creates a second entry for a known doctor */
 const domains = fakeRepo('domainId');
 const departments = fakeRepo('departmentId');

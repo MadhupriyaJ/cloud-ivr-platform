@@ -104,7 +104,8 @@ console.log('OK audit interceptor: success, failure, masked identifiers');
 
 /* 4. IVR tool calls are audited with the caller as actor */
 const toolAudit = fakeAudit();
-const patients = { createQueryBuilder: () => ({ where() { return this; }, orderBy() { return this; }, getOne: async () => ({ patientId: 'pat-1', patientCode: 'PAT-1', fullName: 'Lakshmi Ramesh', phoneNumber: '+919876543210', dateOfBirth: null }) }) };
+const lakshmi = { patientId: 'pat-1', patientCode: 'PAT-1', fullName: 'Lakshmi Ramesh', phoneNumber: '+919876543210', dateOfBirth: null };
+const patients = { createQueryBuilder: () => ({ where() { return this; }, orderBy() { return this; }, getOne: async () => lakshmi, getMany: async () => [lakshmi] }) };
 const hospital = { listUpcomingAppointmentsForPatient: async () => [], listDoctors: async () => [] };
 const tools = new HospitalToolsService(hospital, { isConfigured: false }, patients, toolAudit);
 tools.startSession('call-1', { callerPhone: '+919876543210', conversationId: 'conv-1', organizationName: 'Test Hospital' });

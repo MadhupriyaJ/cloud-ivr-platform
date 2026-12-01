@@ -21,6 +21,7 @@ import { RescheduleAppointmentDto } from './dto/reschedule-appointment.dto';
 import { HospitalIvrRequestDto } from './dto/hospital-ivr-request.dto';
 import { BootstrapHospitalDto } from './dto/bootstrap-hospital.dto';
 import { findBookingConflict } from './booking-rules';
+import { nameWords, samePersonName } from './patient-names';
 
 @Injectable()
 export class HospitalService {
@@ -177,12 +178,14 @@ export class HospitalService {
 
   async createPatient(payload: CreatePatientDto): Promise<PatientEntity> {
     const sanitizedName = this.cleanPatientName(payload.fullName);
-    // Every number is stored as +91XXXXXXXXXX, and one mobile is one patient:
-    // "9876543210", "+91 98765 43210" and "09876543210" find the same record.
+    // Every number is stored as +91XXXXXXXXXX: "9876543210", "+91 98765 43210"
+    // and "09876543210" are the same mobile. A family may share one mobile, so
+    // the existing record is reused only when the name is the same person;
+    // another name on that mobile is a new patient (never a rename).
     const phone = normalizeMobile(payload.phoneNumber);
     if (!phone.ok) throw new BadRequestException(`Invalid mobile number: ${phone.reason}`);
     payload = { ...payload, phoneNumber: phone.e164 };
-    const existing = await this.findPatientByLast10(phone.last10);
+    const existing = await this.findHouseholdMember(phone.last10, sanitizedName);
 
     if (existing) {
       const nextPayload: Partial<CreatePatientDto> = {
@@ -285,7 +288,31 @@ export class HospitalService {
       .getOne();
   }
 
-  /** All patient ids that share a mobile with this patient (duplicates from older data included). */
+  /**
+   * The patient on this mobile with this name, if any. Without a usable name
+   * (older callers), or when the only record has a placeholder name, the
+   * newest record on the mobile is returned as before.
+   */
+  async findHouseholdMember(last10: string, name?: string | null): Promise<PatientEntity | null> {
+    if (!/^\d{10}$/.test(last10)) return null;
+    const household = await this.patientRepository
+      .createQueryBuilder('patient')
+      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
+      .orderBy('patient.CreatedAt', 'DESC')
+      .getMany();
+    if (!household.length) return null;
+    if (!nameWords(name).length) return household[0];
+    const named = household.find((patient) => samePersonName(patient.fullName, name));
+    if (named) return named;
+    const placeholder = household.find((patient) => !nameWords(patient.fullName).length || this.isWeakPatientName(patient.fullName ?? ''));
+    return placeholder ?? null;
+  }
+
+  /**
+   * All patient ids that are this same person: the same mobile AND the same
+   * name (duplicate rows from older data). Family members sharing the mobile
+   * are different people and are not included.
+   */
   private async samePersonPatientIds(patientId: string): Promise<string[]> {
     const patient = await this.patientRepository.findOne({ where: { patientId } });
     const last10 = phoneLast10(patient?.phoneNumber);
@@ -293,9 +320,11 @@ export class HospitalService {
     const rows = await this.patientRepository
       .createQueryBuilder('patient')
       .select('patient.PatientId', 'patientId')
+      .addSelect('patient.FullName', 'fullName')
       .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
       .getRawMany();
-    const ids = new Set([patientId, ...rows.map((row: any) => String(row.patientId))].map((id) => id.toLowerCase()));
+    const same = rows.filter((row: any) => samePersonName(row.fullName, patient.fullName));
+    const ids = new Set([patientId, ...same.map((row: any) => String(row.patientId))].map((id) => id.toLowerCase()));
     return [...ids];
   }
 
@@ -305,8 +334,13 @@ export class HospitalService {
       ? await this.patientRepository.findOne({ where: { patientId: payload.patientId } })
       : null;
 
-    if (!patient && (payload.patientCode || payload.phoneNumber)) {
-      patient = await this.lookupPatient(payload.patientCode, payload.phoneNumber);
+    if (!patient && payload.patientCode) {
+      patient = await this.lookupPatient(payload.patientCode, undefined);
+    }
+    if (!patient && payload.phoneNumber) {
+      // Phone + name: the family member with that name on this mobile (a new
+      // name on the mobile becomes a new patient below, not a rename).
+      patient = await this.findHouseholdMember(phoneLast10(payload.phoneNumber), this.cleanPatientName(payload.patientName));
     }
 
     if (!patient) {
@@ -321,8 +355,11 @@ export class HospitalService {
         phoneNumber: payload.phoneNumber,
       });
     } else if (payload.patientName) {
+      // Only tidy up the name of the same person (or a placeholder like "hello");
+      // never turn one family member into another.
       const sanitizedName = this.cleanPatientName(payload.patientName);
-      if (sanitizedName && this.shouldReplacePatientName(patient.fullName, sanitizedName)) {
+      const samePerson = samePersonName(patient.fullName, sanitizedName) || this.isWeakPatientName(patient.fullName ?? '');
+      if (sanitizedName && samePerson && this.shouldReplacePatientName(patient.fullName, sanitizedName)) {
         patient.fullName = sanitizedName;
         patient = await this.patientRepository.save(patient);
       }

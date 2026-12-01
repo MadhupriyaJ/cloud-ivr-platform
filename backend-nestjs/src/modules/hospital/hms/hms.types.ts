@@ -75,6 +75,8 @@ export type HmsHealth = { provider: string; ok: boolean; latencyMs: number; deta
 export interface HmsAdapter {
   readonly provider: string;
   findPatientByPhone(phone: string): Promise<HmsPatient | null>;
+  /** Every patient registered on this mobile (a family can share one number), oldest first. */
+  findPatientsByPhone?(phone: string): Promise<HmsPatient[]>;
   getPatient(patientId: string): Promise<HmsPatient | null>;
   createPatient(input: {
     fullName: string;

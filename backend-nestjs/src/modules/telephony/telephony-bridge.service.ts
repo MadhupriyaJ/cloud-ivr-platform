@@ -526,6 +526,8 @@ export class TelephonyBridgeService {
           // still has buffered and cut the model's copy of the reply to what
           // the caller actually heard.
           toolRunner.onCallerInterrupted();
+          // Lets booking/cancel/reschedule require a "yes" from a later caller turn.
+          this.hospitalTools?.noteCallerTurn?.(clientId);
           if (context.pendingMarks > 0) {
             const heardMs = context.latestMediaTimestamp - context.itemStartTimestamp;
             const truncate = playback.interrupt(heardMs);

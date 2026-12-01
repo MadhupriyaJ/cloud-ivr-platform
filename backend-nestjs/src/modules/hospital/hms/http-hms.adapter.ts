@@ -90,6 +90,13 @@ export class HttpHmsAdapter implements HmsAdapter {
     return first ? mapPatient(first) : null;
   }
 
+  async findPatientsByPhone(phone: string): Promise<HmsPatient[]> {
+    const digits = String(phone || '').replace(/\D/g, '').slice(-10);
+    if (digits.length < 10) return [];
+    const rows = await this.get<any[]>(`/patients?phone=${encodeURIComponent(digits)}`);
+    return (Array.isArray(rows) ? rows : []).map(mapPatient);
+  }
+
   async getPatient(patientId: string): Promise<HmsPatient | null> {
     try {
       return mapPatient(await this.get(`/patients/${encodeURIComponent(patientId)}`));

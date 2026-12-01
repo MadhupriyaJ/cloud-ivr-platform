@@ -52,6 +52,23 @@ export class DatabaseHmsAdapter implements HmsAdapter {
       : null;
   }
 
+  async findPatientsByPhone(phone: string) {
+    const last10 = String(phone || '').replace(/\D/g, '').slice(-10);
+    if (last10.length < 10) return [];
+    const rows = await this.patients
+      .createQueryBuilder('patient')
+      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
+      .orderBy('patient.CreatedAt', 'ASC')
+      .getMany();
+    return rows.map((patient) => ({
+      patientId: patient.patientId,
+      patientCode: patient.patientCode,
+      fullName: patient.fullName,
+      phoneNumber: patient.phoneNumber,
+      dateOfBirth: patient.dateOfBirth ?? null,
+    }));
+  }
+
   async getPatient(patientId: string) {
     const patient = this.patients.findOne ? await this.patients.findOne({ where: { patientId } }) : null;
     return patient

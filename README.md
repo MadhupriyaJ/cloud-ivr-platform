@@ -88,6 +88,11 @@ Azure AI Speech keys are not used by the IVR (only by old helper endpoints).
   confirmation is texted to that number). Hearing, cancelling or rescheduling
   existing appointments, and reports or bills, also need the full name or date of
   birth. When no date of birth is on file the IVR asks for the name instead.
+- **Family members** — several patients can share one mobile. The IVR asks who
+  the appointment is for and books that person; someone not yet registered (a
+  parent, a child) is registered on the same number, never by renaming the
+  existing patient. Duplicate checks are per person, so a mother and son can see
+  the same doctor the same day.
 - **Escalation** — assigned to an available agent; not accepted within
   `ESCALATION_ACCEPT_TIMEOUT_SECONDS` (120) it goes back to the queue; a caller
   who leaves before an agent accepts closes it as *abandoned*.

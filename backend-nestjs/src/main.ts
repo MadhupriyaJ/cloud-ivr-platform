@@ -322,6 +322,8 @@ async function bootstrap() {
             // Barge-in: the service has already cancelled its reply; the
             // browser stops playback and reports how much was heard.
             toolRunner.onCallerInterrupted();
+            // Lets booking/cancel/reschedule require a "yes" from a later caller turn.
+            hospitalTools.noteCallerTurn(clientId);
             safeSend(ws, { type: 'caller_speech_started', itemId: message.item_id });
             return;
           }
