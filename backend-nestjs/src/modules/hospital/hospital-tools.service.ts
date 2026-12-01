@@ -33,8 +33,16 @@ export type ToolCallContext = {
   organizationName: string;
 };
 
+type SessionPatient = { patientId: string; patientCode: string; fullName: string; phoneNumber: string };
+
 type ToolSession = ToolCallContext & {
-  patient?: { patientId: string; patientCode: string; fullName: string; phoneNumber: string };
+  /** Verified (mobile + name or date of birth): may hear and change existing bookings, reports, bills. */
+  patient?: SessionPatient;
+  /**
+   * Identified by the registered mobile only: may make a NEW booking (texted to
+   * that mobile) but hears nothing already on record.
+   */
+  caller?: SessionPatient;
   failedVerifications: number;
   /** Appointment ids already texted in this call, so a repeat does not resend. */
   smsSentFor: Set<string>;
@@ -96,14 +104,14 @@ const TOOLS: RealtimeTool[] = [
     type: 'function',
     name: 'verify_patient',
     description:
-      'Verify an existing patient before anything personal (booking, appointments, reports, bills). ' +
-      'Ask the caller for their registered mobile number (unless calling from it) and their full name or date of birth.',
+      'Look up the caller by registered mobile number. For a NEW booking the mobile number alone is enough: call it with only phone_number. ' +
+      'Only to hear, change or cancel existing appointments, or for reports and bills, also ask for the full name or date of birth and call it again with them.',
     parameters: {
       type: 'object',
       properties: {
         phone_number: { type: 'string', description: 'Registered mobile number. Omit on a phone call to use the caller ID.' },
-        full_name: { type: 'string', description: 'Patient full name in English letters.' },
-        date_of_birth: { type: 'string', description: 'YYYY-MM-DD, if the caller gives it.' },
+        full_name: { type: 'string', description: 'Patient full name in English letters. Only needed for existing appointments, reports, bills.' },
+        date_of_birth: { type: 'string', description: 'YYYY-MM-DD, if the caller gives it. Only needed for existing appointments, reports, bills.' },
       },
     },
   },
@@ -130,7 +138,7 @@ const TOOLS: RealtimeTool[] = [
     type: 'function',
     name: 'book_appointment',
     description:
-      'Book a slot for the verified patient. Only call after the caller has confirmed doctor, date and time.',
+      'Book a slot for the patient found by verify_patient (mobile number is enough) or just registered. Only call after the caller has confirmed doctor, date and time.',
     parameters: {
       type: 'object',
       properties: {
@@ -269,14 +277,16 @@ export class HospitalToolsService {
       `Today is ${weekday}, ${today}; the time now is ${time} India time. Work out dates like "tomorrow" or "Monday" from this.`,
       'Use the tools for every fact about doctors, slots, appointments, lab reports and bills. Never invent a doctor, a time or a status.',
       'Tool arguments are always in English letters: dates as YYYY-MM-DD, times as HH:MM 24-hour, names transliterated to English.',
-      'Booking flow: find the doctor, offer two or three free slots, verify or register the patient, read back doctor, date and time and get a yes, then book.',
+      'Booking flow: find the doctor, offer two or three free slots, ask only for the registered mobile number and call verify_patient with just phone_number (register_patient if it is not registered), read back doctor, date and time and get a yes, then book.',
+      'For a NEW booking never ask for the name or date of birth of a registered number, and never refuse a new booking because a name or date of birth did not match: the mobile number is enough (can_book true).',
       'Never call book_appointment, cancel_appointment or reschedule_appointment in the same turn as verify_patient or register_patient: after verification, read back the details, stop, and wait for the caller to say yes in their next turn.',
-      'Before sharing or changing anything personal, the patient must be verified with verify_patient (or newly registered).',
+      'To hear, cancel or reschedule existing appointments, or for lab reports and bills, the caller must be fully verified: ask for the full name or date of birth and call verify_patient with it (verified true). If no date of birth is on file, ask for the full name.',
       'When the caller says a mobile number, read it back digit by digit and wait for a yes before using it. If a tool says the number is invalid, ask for it again digit by digit.',
       'An appointment is booked only when book_appointment returns booked true; if it returns already_booked, tell the caller they are already booked and do not book again.',
       'After booking, tell the caller the 6-character reference, spelled out one character at a time.',
       'A follow-up visit with the same doctor on a different date is normal: book it. Only the same doctor on the same date, or two appointments at the same date and time, is a duplicate.',
-      'If book_appointment returns already_booked, or verify_patient shows the caller already has an appointment with the doctor they want on the date they want, do not book again: tell the caller they already have that appointment (doctor, date, time, reference)' +
+      'If book_appointment returns already_booked without existing details, say only that this number already has a booking then and offer another date or time. ' +
+        'If it returns existing details (verified caller), or verify_patient shows the caller already has an appointment with the doctor they want on the date they want, do not book again: tell the caller they already have that appointment (doctor, date, time, reference)' +
         (this.sms.isConfigured ? ', call send_appointment_sms with its reference,' : '') +
         ' and offer another date or to reschedule it.',
       'Before cancel_appointment or reschedule_appointment, read back exactly what will change (doctor, old and new date and time) and wait for a clear yes in the caller\'s next turn.',
@@ -376,7 +386,7 @@ export class HospitalToolsService {
     this.audit.record({
       action: `ivr_tool.${name}`,
       resourceType: 'patient',
-      resourceId: session.patient?.patientId ?? '-',
+      resourceId: session.patient?.patientId ?? session.caller?.patientId ?? '-',
       category: changes ? 'data_change' : 'data_access',
       outcome: result.ok === false ? (result.needs_verification || result.locked ? 'denied' : 'failure') : 'success',
       actor: { type: 'caller', id: session.callerPhone ? maskPhone(session.callerPhone) : `conversation:${session.conversationId ?? '-'}` },
@@ -515,7 +525,15 @@ export class HospitalToolsService {
 
   private async verifyPatient(session: ToolSession, args: Record<string, any>): Promise<ToolResult> {
     if (session.failedVerifications >= MAX_VERIFY_ATTEMPTS) {
-      return { ok: false, verified: false, locked: true, error: 'Too many failed attempts. Offer to connect a staff member.' };
+      return {
+        ok: false,
+        verified: false,
+        locked: true,
+        can_book: Boolean(session.caller),
+        error:
+          'Too many failed attempts: existing records cannot be shared on this call. Offer to connect a staff member.' +
+          (session.caller ? ' A new booking for the registered number can still go ahead.' : ''),
+      };
     }
     const phone = String(args.phone_number || session.callerPhone || '').trim();
     if (!phone) return { ok: false, verified: false, error: 'Ask the caller for their registered mobile number.' };
@@ -529,31 +547,54 @@ export class HospitalToolsService {
       return { ok: true, verified: false, registered: false, message: 'This number is not registered. Offer to register.' };
     }
 
-    const dob = String(args.date_of_birth || '').trim();
-    const name = String(args.full_name || '').trim();
-    if (!dob && !name) {
-      return { ok: false, verified: false, error: 'Ask for the patient full name or date of birth.' };
-    }
-
-    const storedDob = patient.dateOfBirth ? toDateOnly(patient.dateOfBirth) : '';
-    const matched = storedDob && dob ? storedDob === dob : name ? namesMatch(name, patient.fullName) : false;
-
-    if (!matched) {
-      session.failedVerifications += 1;
-      return {
-        ok: true,
-        verified: false,
-        attempts_left: MAX_VERIFY_ATTEMPTS - session.failedVerifications,
-        message: 'Details do not match our records.',
-      };
-    }
-
-    session.patient = {
+    // The registered mobile is enough for a NEW booking (confirmation goes to
+    // that mobile). Hearing or changing what is already on record needs more.
+    const found: SessionPatient = {
       patientId: patient.patientId,
       patientCode: patient.patientCode,
       fullName: patient.fullName,
       phoneNumber: patient.phoneNumber,
     };
+    session.caller = found;
+    const identifiedOnly = (message: string, extra: ToolResult = {}): ToolResult => ({
+      ok: true,
+      registered: true,
+      identified: true,
+      verified: false,
+      can_book: true,
+      ...extra,
+      message:
+        `${message} A new booking for this number can go ahead now. ` +
+        'Do not share existing appointments, reports or bills, or cancel or reschedule, until verified.',
+    });
+
+    const dob = String(args.date_of_birth || '').trim();
+    const name = String(args.full_name || '').trim();
+    if (!dob && !name) {
+      return identifiedOnly(
+        'Number is registered. For existing appointments, reports or bills, ask the full name or date of birth and call verify_patient again.',
+      );
+    }
+
+    // No date of birth on file: a date of birth alone cannot be checked, and
+    // that is not the caller's mistake, so it is not counted as a failed attempt.
+    const storedDob = patient.dateOfBirth ? toDateOnly(patient.dateOfBirth) : '';
+    if (dob && !storedDob && !name) {
+      return identifiedOnly('No date of birth is on file for this number. If they need existing records, ask for the full name instead.', {
+        need_full_name: true,
+      });
+    }
+
+    const matched = storedDob && dob ? storedDob === dob : name ? namesMatch(name, patient.fullName) : false;
+
+    if (!matched) {
+      session.failedVerifications += 1;
+      return identifiedOnly('Name or date of birth does not match our records.', {
+        attempts_left: Math.max(0, MAX_VERIFY_ATTEMPTS - session.failedVerifications),
+      });
+    }
+
+    session.patient = found;
     const upcoming = await this.hms.listUpcomingAppointmentsForPatient(patient.patientId).catch(() => []);
     return {
       ok: true,
@@ -611,9 +652,16 @@ export class HospitalToolsService {
   /* ───────────────────────────── appointments ───────────────────────────── */
 
   private async book(session: ToolSession, args: Record<string, any>): Promise<ToolResult> {
-    const blocked = this.requirePatient(session);
-    if (blocked) return blocked;
-    const patient = session.patient!;
+    // A new booking needs only the registered mobile (identified), not full verification.
+    const patient = session.patient ?? session.caller;
+    if (!patient) {
+      return {
+        ok: false,
+        needs_verification: true,
+        error: 'Ask for the registered mobile number and call verify_patient with it (register_patient if it is not registered).',
+      };
+    }
+    const verified = Boolean(session.patient);
 
     const doctor = (await this.hms.listDoctors()).find(
       (item) => String(item.doctorId).toLowerCase() === String(args.doctor_id || '').toLowerCase(),
@@ -639,13 +687,30 @@ export class HospitalToolsService {
         `${session.organizationName}: you already have an appointment with ${details.doctor} (${details.department}) on ` +
           `${details.date} at ${details.time}. Ref ${details.reference}. To change it, call us.`,
       );
+      const smsSent = sms === 'sent' || sms === 'already_sent';
+      if (!verified) {
+        // Identified by mobile only: say that it is already booked, not what is booked.
+        return {
+          ok: false,
+          already_booked: true,
+          same_doctor: Boolean(existing.sameDoctor),
+          sms,
+          sms_sent: smsSent,
+          message:
+            (existing.sameDoctor
+              ? 'This number already has an appointment with this doctor on this date. Offer a different date.'
+              : 'This number already has another appointment at this date and time. Offer a different time.') +
+            (smsSent ? ' The existing booking was texted to the registered mobile.' : '') +
+            ' Do not read out the existing booking unless the caller is verified with full name or date of birth.',
+        };
+      }
       return {
         ok: false,
         already_booked: true,
         same_doctor: Boolean(existing.sameDoctor),
         existing: details,
         sms,
-        sms_sent: sms === 'sent' || sms === 'already_sent',
+        sms_sent: smsSent,
         message: existing.sameDoctor
           ? 'The patient already has an appointment with this doctor on this date. Tell them the existing booking; offer a different date or to reschedule it.'
           : 'The patient already has another appointment at this date and time. Offer a different time.',
@@ -687,7 +752,7 @@ export class HospitalToolsService {
   }
 
   /**
-   * Text the verified patient once per appointment per call; returns the SMS
+   * Text the patient (verified or identified by mobile) once per appointment per call; returns the SMS
    * status. With the notifier the message is logged (Reminders page) with its
    * delivery status, and `once` makes it at-most-once across calls too
    * (used for the booking confirmation).
@@ -695,19 +760,21 @@ export class HospitalToolsService {
   private async textOnce(session: ToolSession, appointmentId: string, body: string, once?: string): Promise<string> {
     const key = String(appointmentId).toLowerCase();
     if (session.smsSentFor.has(key)) return 'already_sent';
+    // Always the mobile on record, never a number the caller just said.
+    const recipient = (session.patient ?? session.caller)!;
     if (this.notifier) {
       const status = await this.notifier.sendTracked({
         type: 'appointment_details',
         dedupeKey: once ?? `appointment_details:${key}:${session.conversationId ?? Date.now()}`,
-        to: session.patient!.phoneNumber,
+        to: recipient.phoneNumber,
         body,
-        patientId: session.patient!.patientId,
+        patientId: recipient.patientId,
         appointmentId,
       });
       if (status === 'sent' || status === 'already_sent') session.smsSentFor.add(key);
       return status;
     }
-    const result = await this.sms.send(session.patient!.phoneNumber, body, { templateKey: 'appointment_details' });
+    const result = await this.sms.send(recipient.phoneNumber, body, { templateKey: 'appointment_details' });
     if (result.status === 'sent') session.smsSentFor.add(key);
     if (result.status !== 'sent') {
       this.logger.log(`SMS to patient not sent (${result.status}): ${'reason' in result ? result.reason : 'error' in result ? result.error : ''}`);

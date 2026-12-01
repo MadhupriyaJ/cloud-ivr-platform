@@ -151,6 +151,82 @@ assert.equal(moved, 1);
 assert.equal(await notifier.sendTracked({ type: 'appointment_details', dedupeKey: 'booking_confirmation:a1', to: '+919876543211', body: 'x' }), 'already_sent');
 console.log('OK duplicate refused, follow-up booked, reschedule checked; booking SMS with reference sent once and tracked');
 
+/* 4b. New booking needs only the registered mobile; existing records need full verification */
+{
+  const texts = [];
+  const made = [];
+  const hms = {
+    // As in the live data: registered, no date of birth on file.
+    findPatientByPhone: async () => ({ patientId: 'p9', patientCode: 'PAT-9', fullName: 'Madhu Priya', phoneNumber: '+918838756536', dateOfBirth: null }),
+    listUpcomingAppointmentsForPatient: async () => made,
+    listDoctors: async () => [{ doctorId: 'dS', doctorName: 'Dr. M. Sampathkumar', departmentId: 'card', departmentName: 'Cardiology' }],
+    findConflictingAppointment: async (_p, doctorId, date, time) => {
+      const hit = findBookingConflict(made, { doctorId, date, time }, (row) => ({ doctorId: row.doctorId, date: row.appointmentDate, time: row.appointmentTime }));
+      return hit ? { ...hit.row, sameDoctor: hit.sameDoctor } : null;
+    },
+    createAppointment: async (input) => {
+      const row = { appointmentId: `n${made.length + 1}`, appointmentCode: `APT-20261202-QQ00${made.length + 1}0`, doctorId: input.doctorId, doctorName: 'Dr. M. Sampathkumar', departmentName: 'Cardiology', appointmentDate: input.appointmentDate, appointmentTime: input.appointmentTime };
+      made.push(row);
+      return row;
+    },
+  };
+  const sms = { isConfigured: true, send: async (to, body) => (texts.push({ to, body }), { status: 'sent', sid: 'SMx', to }) };
+  const t = new HospitalToolsService({}, sms, {}, fakeAudit(), hms);
+
+  // Nothing identified yet: booking is refused and the assistant is told to ask for the mobile.
+  t.startSession('b0', { conversationId: 'k0', organizationName: 'City Hospital' });
+  const none = await t.execute('b0', 'book_appointment', { doctor_id: 'dS', date: '2026-12-02', time: '09:00' });
+  assert.equal(none.needs_verification, true);
+  assert.match(none.error, /registered mobile number/);
+
+  // The transcript case: mobile + a date of birth, but none is on file.
+  t.startSession('b1', { conversationId: 'k1', organizationName: 'City Hospital' });
+  const byDob = await t.execute('b1', 'verify_patient', { phone_number: '8838756536', date_of_birth: '1998-07-30' });
+  assert.equal(byDob.can_book, true, 'registered mobile is enough to book');
+  assert.equal(byDob.verified, false);
+  assert.equal(byDob.need_full_name, true, 'asked for the name instead of failing');
+  assert.equal(byDob.attempts_left, undefined, 'missing DOB on file is not a failed attempt');
+  assert.equal(byDob.patient_name, undefined, 'name not revealed to an unverified caller');
+  const booked = await t.execute('b1', 'book_appointment', { doctor_id: 'dS', date: '2026-12-02', time: '09:00' });
+  assert.equal(booked.booked, true, 'first-time booking goes through');
+  assert.equal(texts.at(-1).to, '+918838756536', 'confirmation goes to the registered mobile');
+  // ...but existing records stay closed until verified.
+  assert.equal((await t.execute('b1', 'list_my_appointments', {})).needs_verification, true);
+  assert.equal((await t.execute('b1', 'cancel_appointment', { reference: 'QQ0010' })).needs_verification, true);
+
+  // Only the mobile, no name/DOB: identified, can book.
+  t.startSession('b2', { conversationId: 'k2', organizationName: 'City Hospital' });
+  const byPhone = await t.execute('b2', 'verify_patient', { phone_number: '8838756536' });
+  assert.equal(byPhone.ok, true);
+  assert.equal(byPhone.can_book, true);
+  // Same doctor, same day again: refused, but the unverified caller is not told the details.
+  const dup = await t.execute('b2', 'book_appointment', { doctor_id: 'dS', date: '2026-12-02', time: '10:00' });
+  assert.equal(dup.already_booked, true);
+  assert.equal(dup.existing, undefined, 'no booking details for an unverified caller');
+  assert.equal(dup.sms_sent, true, 'details texted to the registered mobile instead');
+  assert.equal(made.length, 1);
+  // A follow-up on another date is fine.
+  assert.equal((await t.execute('b2', 'book_appointment', { doctor_id: 'dS', date: '2026-12-09', time: '09:00' })).booked, true);
+
+  // Wrong name: counted as a failed attempt, records stay closed, a new booking is still allowed.
+  t.startSession('b3', { conversationId: 'k3', organizationName: 'City Hospital' });
+  const wrong = await t.execute('b3', 'verify_patient', { phone_number: '8838756536', full_name: 'Someone Else' });
+  assert.equal(wrong.verified, false);
+  assert.equal(wrong.attempts_left, 2);
+  assert.equal(wrong.can_book, true);
+  assert.equal((await t.execute('b3', 'list_my_appointments', {})).needs_verification, true);
+
+  // Right name: fully verified, existing bookings read back.
+  const right = await t.execute('b3', 'verify_patient', { phone_number: '8838756536', full_name: 'Madhu Priya' });
+  assert.equal(right.verified, true);
+  assert.equal(right.upcoming_appointments.length, 2);
+  const dupVerified = await t.execute('b3', 'book_appointment', { doctor_id: 'dS', date: '2026-12-02', time: '11:00' });
+  assert.equal(dupVerified.existing.reference, 'QQ0010', 'verified caller hears the existing booking');
+
+  assert.match(t.instructions(), /never refuse a new booking because a name or date of birth did not match/);
+  console.log('OK new booking needs only the registered mobile; existing records need name or date of birth');
+}
+
 /* 5. Doctor import never creates a second entry for a known doctor */
 const domains = fakeRepo('domainId');
 const departments = fakeRepo('departmentId');

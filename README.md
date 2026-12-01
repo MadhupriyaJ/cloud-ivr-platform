@@ -84,6 +84,10 @@ Azure AI Speech keys are not used by the IVR (only by old helper endpoints).
   on one day, or two doctors at the same date and time; the existing booking is
   read back (and texted, once SMS is configured). The same doctor on another date
   (a follow-up) is booked normally. Reschedules follow the same rule.
+- **Verification** — a new booking needs only the registered mobile number (the
+  confirmation is texted to that number). Hearing, cancelling or rescheduling
+  existing appointments, and reports or bills, also need the full name or date of
+  birth. When no date of birth is on file the IVR asks for the name instead.
 - **Escalation** — assigned to an available agent; not accepted within
   `ESCALATION_ACCEPT_TIMEOUT_SECONDS` (120) it goes back to the queue; a caller
   who leaves before an agent accepts closes it as *abandoned*.
