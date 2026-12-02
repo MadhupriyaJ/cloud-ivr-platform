@@ -1,10 +1,12 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { DomainParamGuard } from '../auth/domain-scope';
 import { PromptTemplatesService } from './prompt-templates.service';
 import { CreatePromptTemplateDto } from './dto/create-prompt-template.dto';
 import { UpdatePromptTemplateDto } from './dto/update-prompt-template.dto';
 import { RequirePermissions } from '../auth/auth.decorators';
 
 @Controller('domains/:domainId/prompts')
+@UseGuards(DomainParamGuard)
 @RequirePermissions('ivr_config:read')
 export class PromptTemplatesController {
   constructor(private readonly service: PromptTemplatesService) {}

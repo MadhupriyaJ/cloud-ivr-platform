@@ -19,6 +19,7 @@ import { RealtimeModule } from './modules/realtime/realtime.module';
 import { SpeechModule } from './modules/speech/speech.module';
 import { ToolDefinitionsModule } from './modules/tool-definitions/tool-definitions.module';
 import { HospitalModule } from './modules/hospital/hospital.module';
+import { ToolkitsModule } from './modules/toolkits/toolkits.module';
 import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { IvrEngineModule } from './modules/ivr-engine/ivr-engine.module';
 import { AppCacheModule } from './common/cache.module';
@@ -60,6 +61,8 @@ import { ClusterModule } from './modules/cluster/cluster.module';
     SpeechModule,
     ToolDefinitionsModule,
     HospitalModule,
+    // Voice tools per industry (hospital, banking) incl. the banking module and its staff API.
+    ToolkitsModule,
     AnalyticsModule,
     IvrEngineModule,
     TelephonyModule,

@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import type { RealtimeTool } from '../realtime/azure-realtime';
+import { DomainToolkit, normalizeIndustry, ToolCallContext, ToolkitDomain, ToolResult } from '../realtime/domain-toolkit';
 import { SmsService } from '../notifications/sms.service';
 import { PatientEntity } from './patient.entity';
 import { HospitalService, toDateOnly, toTimeText, upcomingIstDates } from './hospital.service';
@@ -27,12 +28,7 @@ import { maskPhone } from '../../common/masking';
  * `register_patient` has succeeded in this call.
  */
 
-export type ToolCallContext = {
-  /** Caller ID on phone calls; empty for the browser studio. */
-  callerPhone?: string;
-  conversationId?: string;
-  organizationName: string;
-};
+export type { ToolCallContext } from '../realtime/domain-toolkit';
 
 type SessionPatient = {
   patientId: string;
@@ -60,7 +56,6 @@ type ToolSession = ToolCallContext & {
   smsSentFor: Set<string>;
 };
 
-type ToolResult = Record<string, unknown>;
 
 const MAX_VERIFY_ATTEMPTS = 3;
 
@@ -241,7 +236,9 @@ const TOOLS: RealtimeTool[] = [
 ];
 
 @Injectable()
-export class HospitalToolsService {
+export class HospitalToolsService implements DomainToolkit {
+  readonly industry = 'healthcare';
+
   private readonly logger = new Logger(HospitalToolsService.name);
   private readonly sessions = new Map<string, ToolSession>();
 
@@ -264,9 +261,8 @@ export class HospitalToolsService {
   private readonly hms: HmsAdapter;
 
   /** Hospital tools apply to healthcare domains only. */
-  appliesTo(domain: { domainCode: string; industryType?: string | null }): boolean {
-    const industry = (domain.industryType || '').toLowerCase();
-    return industry === 'healthcare' || industry === 'hospital' || /hospital|clinic/.test(domain.domainCode);
+  appliesTo(domain: ToolkitDomain): boolean {
+    return normalizeIndustry(domain.industryType) === 'healthcare' || /hospital|clinic/.test(domain.domainCode);
   }
 
   /** Without an SMS provider the SMS tool is not offered, so the assistant cannot claim it texted anyone. */
@@ -311,7 +307,9 @@ export class HospitalToolsService {
         ' and offer another date or to reschedule it.',
       'For cancel_appointment or reschedule_appointment, the read_back says exactly what will change (doctor, old and new date and time): read it once and wait for a clear yes in the caller\'s next turn. Do not read the same details back twice.',
       this.sms.isConfigured
-        ? 'Say an SMS was sent only when the tool result has sms_sent true; otherwise say nothing about SMS.'
+        ? this.sms.channel === 'whatsapp'
+          ? 'Messages to patients go out on WhatsApp (tools still call them sms): say a WhatsApp message was sent to the registered number only when the tool result has sms_sent true; otherwise say nothing about messages. Never say SMS or text.'
+          : 'Say an SMS was sent only when the tool result has sms_sent true; otherwise say nothing about SMS.'
         : 'SMS is not available on this line: never say that an SMS or message was or will be sent.',
       'When the caller asks which doctors are available, call find_doctors and name the departments first, then the doctors of the department they choose.',
       'When the caller names a body part, illness or doctor type (in whatever language they use), map it to a department and call find_doctors with it right away: heart, BP, chest pain → Cardiology; bones, joints, fracture → Orthopedics; children, baby → Pediatrics; brain, nerves, fits, headache → Neurology; skin → Dermatology; pregnancy, women → Obstetrics & Gynecology; ear, nose, throat → ENT; eyes → Ophthalmology; teeth → Dental; fever, general → General Medicine. Only offer departments that exist.',
@@ -794,6 +792,7 @@ export class HospitalToolsService {
         existing.appointmentId,
         `${session.organizationName}: you already have an appointment${forWhom} with ${details.doctor} (${details.department}) on ` +
           `${details.date} at ${details.time}. Ref ${details.reference}. To change it, call us.`,
+        { key: 'appointment_details', vars: messageVars(session, patient, details) },
       );
       const smsSent = sms === 'sent' || sms === 'already_sent';
       if (!verified) {
@@ -854,6 +853,10 @@ export class HospitalToolsService {
       appointment.appointmentId,
       `${session.organizationName}: appointment confirmed${forWhom} with ${doctor.doctorName} (${doctor.departmentName}) on ` +
         `${date} at ${time}. Ref ${reference}. To cancel or change, call us.`,
+      {
+        key: 'booking_confirmed',
+        vars: messageVars(session, patient, { doctor: doctor.doctorName, department: doctor.departmentName, date, time, reference }),
+      },
       `booking_confirmation:${String(appointment.appointmentId).toLowerCase()}`,
     );
 
@@ -878,23 +881,31 @@ export class HospitalToolsService {
    * delivery status, and `once` makes it at-most-once across calls too
    * (used for the booking confirmation).
    */
-  private async textOnce(session: ToolSession, recipient: SessionPatient, appointmentId: string, body: string, once?: string): Promise<string> {
+  private async textOnce(
+    session: ToolSession,
+    recipient: SessionPatient,
+    appointmentId: string,
+    body: string,
+    message: { key: 'booking_confirmed' | 'appointment_details'; vars: Record<string, string> },
+    once?: string,
+  ): Promise<string> {
     const key = String(appointmentId).toLowerCase();
     if (session.smsSentFor.has(key)) return 'already_sent';
     // recipient: a patient on record, so always their registered mobile, never a number the caller just said.
     if (this.notifier) {
       const status = await this.notifier.sendTracked({
-        type: 'appointment_details',
+        type: message.key,
         dedupeKey: once ?? `appointment_details:${key}:${session.conversationId ?? Date.now()}`,
         to: recipient.phoneNumber,
         body,
+        vars: message.vars,
         patientId: recipient.patientId,
         appointmentId,
       });
       if (status === 'sent' || status === 'already_sent') session.smsSentFor.add(key);
       return status;
     }
-    const result = await this.sms.send(recipient.phoneNumber, body, { templateKey: 'appointment_details' });
+    const result = await this.sms.send(recipient.phoneNumber, body, { templateKey: message.key, vars: message.vars });
     if (result.status === 'sent') session.smsSentFor.add(key);
     if (result.status !== 'sent') {
       this.logger.log(`SMS to patient not sent (${result.status}): ${'reason' in result ? result.reason : 'error' in result ? result.error : ''}`);
@@ -924,6 +935,7 @@ export class HospitalToolsService {
       appointment.appointmentId,
       `${session.organizationName}: your appointment with ${details.doctor} (${details.department}) is on ` +
         `${details.date} at ${details.time}. Ref ${details.reference}. To change it, call us.`,
+      { key: 'appointment_details', vars: messageVars(session, session.patient!, details) },
     );
     return { ok: true, reference: details.reference, sms, sms_sent: sms === 'sent' || sms === 'already_sent' };
   }
@@ -1104,4 +1116,21 @@ function toSessionPatient(patient: HmsPatient | SessionPatient): SessionPatient 
 
 function dobOf(patient: SessionPatient): string {
   return patient.dateOfBirth ? toDateOnly(patient.dateOfBirth as any) : '';
+}
+
+/** Values of the appointment message templates (see notification-templates.ts). */
+function messageVars(
+  session: ToolSession,
+  patient: SessionPatient,
+  details: { doctor: string; department: string; date: string; time: string; reference: string },
+): Record<string, string> {
+  return {
+    org: session.organizationName || 'Hospital',
+    patient: patient.fullName,
+    doctor: details.doctor,
+    department: details.department,
+    date: details.date,
+    time: details.time,
+    ref: details.reference,
+  };
 }

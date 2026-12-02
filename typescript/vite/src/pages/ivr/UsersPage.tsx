@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { authJson, useAuthContext } from '@/auth';
-import { fetchAgents } from './api';
-import type { Agent } from './types';
+import { fetchAgents, fetchDomains } from './api';
+import type { Agent, DomainConfig } from './types';
+import { industryOf } from '@/config/menu.config';
 import { formatDateTime, getErrorText, IvrPageHeader, IvrToast, useToast } from './admin';
 
 type Toast = { kind: 'success' | 'danger'; text: string } | null;
@@ -12,25 +13,36 @@ type StaffUser = {
   email: string;
   role: string;
   agentId: string | null;
+  domain: { domainId: string; displayName: string; organizationName: string; industry: string | null } | null;
   isActive: boolean;
   lockedUntil: string | null;
   lastLoginAt: string | null;
   createdAt: string;
 };
 
-type RoleInfo = { code: string; label: string; permissions: string[] };
+type RoleInfo = { code: string; label: string; scope: string; permissions: string[] };
 
-/** Staff accounts and roles (Super Admin / Hospital Admin). */
+/** Whether a role can be given in a domain of `industry` (null = no domain: platform). Mirrors permissions.ts roleFitsDomain. */
+const roleFits = (role: RoleInfo, industry: string | null) =>
+  role.scope === 'platform' ? industry === null : industry !== null && (role.scope === 'any' || role.scope === industry);
+
+/**
+ * Staff accounts and roles. The super admin manages every domain's users and
+ * chooses each user's domain; a domain admin (Hospital Admin, Bank Admin)
+ * manages only their own domain's users, with that domain's roles.
+ */
 const UsersPage = () => {
   const { currentUser, hasPermission } = useAuthContext();
   const canWrite = hasPermission('users:write');
   const [users, setUsers] = useState<StaffUser[]>([]);
   const [roles, setRoles] = useState<RoleInfo[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [domains, setDomains] = useState<DomainConfig[]>([]);
+  const superAdmin = currentUser?.role === 'super_admin';
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<Toast>(null);
   const [oneTimeLink, setOneTimeLink] = useState<{ email: string; link: string; expiresAt: string } | null>(null);
-  const [form, setForm] = useState({ name: '', email: '', role: 'agent', agentId: '' });
+  const [form, setForm] = useState({ name: '', email: '', role: 'agent', agentId: '', domainId: '' });
 
   useToast(toast, () => setToast(null));
 
@@ -44,6 +56,7 @@ const UsersPage = () => {
       setUsers(userList.items);
       setRoles(roleList.items);
       if (hasPermission('agents:read')) setAgents(await fetchAgents().catch(() => []));
+      if (superAdmin) setDomains(await fetchDomains().catch(() => []));
     } catch (error) {
       setToast({ kind: 'danger', text: `Failed to load users: ${getErrorText(error)}` });
     } finally {
@@ -56,7 +69,14 @@ const UsersPage = () => {
     void load();
   }, [load]);
 
-  const assignableRoles = roles.filter((role) => currentUser?.role === 'super_admin' || role.code !== 'super_admin');
+  /** Industry of a domain chosen in the form ('' = platform, super admin only). */
+  const industryOfDomain = (domainId: string): string | null => {
+    if (!superAdmin) return currentUser?.domain?.industry ?? null;
+    if (!domainId) return null;
+    return industryOf(domains.find((domain) => domain.domain_uuid === domainId)?.industry);
+  };
+  const rolesFor = (industry: string | null) => roles.filter((role) => roleFits(role, industry));
+  const formRoles = rolesFor(industryOfDomain(form.domainId));
   const roleLabel = (code: string) => roles.find((role) => role.code === code)?.label ?? code;
 
   const run = async (action: () => Promise<void>, success: string) => {
@@ -80,13 +100,14 @@ const UsersPage = () => {
           name: form.name.trim(),
           email: form.email.trim(),
           role: form.role,
-          agentId: form.agentId || undefined
+          agentId: form.agentId || undefined,
+          domainId: superAdmin && form.domainId ? form.domainId : undefined
         })
       });
       if (result.setupLink) {
         setOneTimeLink({ email: result.user.email, link: result.setupLink, expiresAt: result.setupLinkExpiresAt ?? '' });
       }
-      setForm({ name: '', email: '', role: 'agent', agentId: '' });
+      setForm({ name: '', email: '', role: 'agent', agentId: '', domainId: form.domainId });
     }, 'User created. Give them the one-time setup link.');
 
   const update = (user: StaffUser, changes: Record<string, unknown>, message: string) =>
@@ -104,7 +125,11 @@ const UsersPage = () => {
     <div className="container-fluid grid gap-5">
       <IvrPageHeader
         title="Users & Roles"
-        description="Staff accounts for the IVR admin. Each role sees only the pages and actions it needs."
+        description={
+          superAdmin
+            ? 'Staff of every domain. Each user works in one domain and only ever sees that domain; super admins see all.'
+            : `Staff of ${currentUser?.domain?.displayName ?? 'your domain'}. Each role sees only the pages and actions it needs.`
+        }
         actions={
           <button className="btn btn-light" onClick={() => void load()} disabled={busy}>
             Reload
@@ -141,8 +166,26 @@ const UsersPage = () => {
             <div className="card-body grid gap-3">
               <input className="input" value={form.name} placeholder="Full name" onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))} />
               <input className="input" type="email" value={form.email} placeholder="Work email" onChange={(event) => setForm((prev) => ({ ...prev, email: event.target.value }))} />
+              {superAdmin && (
+                <select
+                  className="select"
+                  value={form.domainId}
+                  onChange={(event) => {
+                    const domainId = event.target.value;
+                    const fits = rolesFor(industryOfDomain(domainId));
+                    setForm((prev) => ({ ...prev, domainId, role: fits.some((role) => role.code === prev.role) ? prev.role : (fits[0]?.code ?? '') }));
+                  }}
+                >
+                  <option value="">Platform (super admin, all domains)</option>
+                  {domains.map((domain) => (
+                    <option key={domain.domain_uuid} value={domain.domain_uuid}>
+                      {domain.display_name} · {domain.organization_name}
+                    </option>
+                  ))}
+                </select>
+              )}
               <select className="select" value={form.role} onChange={(event) => setForm((prev) => ({ ...prev, role: event.target.value }))}>
-                {assignableRoles.map((role) => (
+                {formRoles.map((role) => (
                   <option key={role.code} value={role.code}>
                     {role.label}
                   </option>
@@ -161,7 +204,7 @@ const UsersPage = () => {
               <div className="text-xs text-gray-600">
                 The user sets their own password with a one-time link. Passwords need 12+ characters and three of: lowercase, uppercase, digits, symbols.
               </div>
-              <button className="btn btn-primary justify-center" onClick={() => void onCreate()} disabled={busy || !form.name.trim() || !form.email.trim()}>
+              <button className="btn btn-primary justify-center" onClick={() => void onCreate()} disabled={busy || !form.name.trim() || !form.email.trim() || !formRoles.some((role) => role.code === form.role)}>
                 Create user
               </button>
             </div>
@@ -178,6 +221,7 @@ const UsersPage = () => {
                 <tr>
                   <th>Name</th>
                   <th>Role</th>
+                  {superAdmin && <th>Domain</th>}
                   <th>Status</th>
                   <th>Last sign-in</th>
                   {canWrite && <th className="text-end">Actions</th>}
@@ -200,7 +244,7 @@ const UsersPage = () => {
                             value={user.role}
                             onChange={(event) => void update(user, { role: event.target.value }, 'Role changed; their sessions were ended.')}
                           >
-                            {assignableRoles.map((role) => (
+                            {rolesFor(user.domain ? industryOf(user.domain.industry) : null).map((role) => (
                               <option key={role.code} value={role.code}>
                                 {role.label}
                               </option>
@@ -210,6 +254,7 @@ const UsersPage = () => {
                           roleLabel(user.role)
                         )}
                       </td>
+                      {superAdmin && <td className="text-gray-700">{user.domain?.displayName ?? 'All domains'}</td>}
                       <td>
                         {!user.isActive ? (
                           <span className="badge badge-sm badge-outline badge-danger">Inactive</span>

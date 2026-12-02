@@ -4,6 +4,10 @@ import { Type } from 'class-transformer';
 import { DataProtectionService } from './data-protection.service';
 import { AuditService, AuditCategory, AuditOutcome } from '../audit/audit.service';
 import { CurrentUser, Principal, RequirePermissions } from '../auth/auth.decorators';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { UserEntity } from '../auth/auth.entities';
+import { scopedDomainId } from '../auth/domain-scope';
 
 class UpdateRetentionDto {
   @ValidateIf((_, value) => value !== null)
@@ -74,11 +78,18 @@ export class DataProtectionController {
 @Controller('audit-logs')
 @RequirePermissions('audit:read')
 export class AuditLogsController {
-  constructor(private readonly audit: AuditService) {}
+  constructor(
+    private readonly audit: AuditService,
+    @InjectRepository(UserEntity) private readonly users: Repository<UserEntity>,
+  ) {}
 
   @Get()
   async search(@Query() query: AuditQueryDto) {
+    // A domain admin sees what their own domain's staff did; the super admin sees everything.
+    const scope = scopedDomainId();
+    const actorIds = scope ? (await this.users.find({ where: { domainId: scope } })).map((user) => user.userId) : undefined;
     const result = await this.audit.search({
+      actorIds,
       from: query.from ? new Date(query.from) : undefined,
       to: query.to ? new Date(query.to) : undefined,
       actorId: query.actorId,

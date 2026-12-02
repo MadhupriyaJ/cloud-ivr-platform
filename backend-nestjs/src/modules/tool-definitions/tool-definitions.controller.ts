@@ -1,10 +1,12 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { DomainParamGuard } from '../auth/domain-scope';
 import { ToolDefinitionsService } from './tool-definitions.service';
 import { CreateToolDefinitionDto } from './dto/create-tool-definition.dto';
 import { UpdateToolDefinitionDto } from './dto/update-tool-definition.dto';
 import { RequirePermissions } from '../auth/auth.decorators';
 
 @Controller('domains/:domainId/tools')
+@UseGuards(DomainParamGuard)
 @RequirePermissions('ivr_config:read')
 export class ToolDefinitionsController {
   constructor(private readonly service: ToolDefinitionsService) {}

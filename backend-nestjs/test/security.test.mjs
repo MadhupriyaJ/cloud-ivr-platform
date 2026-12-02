@@ -44,6 +44,8 @@ const PUBLIC_ALLOWED = {
   'POST /auth/password/reset': 'single-use reset token',
   'GET /reports/view/:token': 'random link token + DOB check',
   'POST /reports/view/:token': 'random link token + DOB check',
+  'GET /notifications/whatsapp/webhook': 'Meta setup handshake, WHATSAPP_VERIFY_TOKEN',
+  'POST /notifications/whatsapp/webhook': 'Meta X-Hub-Signature-256 (WHATSAPP_APP_SECRET)',
 };
 const TWILIO_PREFIXES = ['/telephony/voice/', '/telephony/recording/', '/notifications/sms/', '/notifications/voice/'];
 
@@ -82,6 +84,9 @@ for (const route of routes) {
     const twilio = TWILIO_PREFIXES.some((prefix) => path.startsWith(prefix));
     const mock = route.controller === 'MockApiController';
     if (!PUBLIC_ALLOWED[route.id] && !twilio && !mock) problems.push(`${route.id} is public without a reason`);
+    if (route.id === 'POST /notifications/whatsapp/webhook' && !/isSignedByMeta/.test(readFileSync(route.file, 'utf8'))) {
+      problems.push(`${route.id}: WhatsApp webhook without signature check`);
+    }
     if (twilio) {
       // Twilio callbacks must check the signature.
       const source = readFileSync(route.file, 'utf8');

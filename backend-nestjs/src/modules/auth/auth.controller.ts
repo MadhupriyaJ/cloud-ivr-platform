@@ -5,7 +5,7 @@ import { CurrentUser, Principal, Public, RequirePermissions } from './auth.decor
 import { ChangePasswordDto, ForgotPasswordDto, LoginDto, ResetPasswordDto, WsTicketDto } from './dto/auth.dto';
 import { isProduction } from './auth-crypto';
 import { clientIp } from '../../common/request-context';
-import { ROLE_CODES, ROLE_LABELS, ROLE_PERMISSIONS } from './permissions';
+import { ROLE_CODES, ROLE_LABELS, ROLE_SCOPE, permissionsFor, roleFitsDomain } from './permissions';
 
 export const REFRESH_COOKIE = 'ivr_rt';
 const REFRESH_COOKIE_PATH = '/api/auth';
@@ -101,9 +101,16 @@ export class AuthController {
 
   @RequirePermissions('users:read')
   @Get('roles')
-  roles() {
+  roles(@CurrentUser() principal: Principal) {
+    // A domain admin only sees the roles that exist in their own domain's industry.
+    const codes = principal.role === 'super_admin' ? ROLE_CODES : ROLE_CODES.filter((code) => roleFitsDomain(code, principal.industry));
     return {
-      items: ROLE_CODES.map((code) => ({ code, label: ROLE_LABELS[code], permissions: ROLE_PERMISSIONS[code] })),
+      items: codes.map((code) => ({
+        code,
+        label: ROLE_LABELS[code],
+        scope: ROLE_SCOPE[code],
+        permissions: permissionsFor(code, ROLE_SCOPE[code] === 'platform' || ROLE_SCOPE[code] === 'any' ? principal.industry : ROLE_SCOPE[code]),
+      })),
     };
   }
 

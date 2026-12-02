@@ -29,6 +29,7 @@ import { promptLines } from './prompts';
 import { issueStreamToken } from './stream-token';
 import { maskPhone } from '../../common/masking';
 import { Public, RequirePermissions } from '../auth/auth.decorators';
+import { scopedDomainId } from '../auth/domain-scope';
 import { Audit } from '../audit/audit.interceptor';
 
 /** Twilio posts form-encoded webhooks; these are the fields we rely on. */
@@ -542,7 +543,7 @@ export class TelephonyController {
 
   @Get('numbers')
   async listNumbers() {
-    return { items: await this.telephony.listNumbers() };
+    return { items: await this.telephony.listNumbers(scopedDomainId()) };
   }
 
   @RequirePermissions('telephony:write')
@@ -573,7 +574,7 @@ export class TelephonyController {
   @Audit({ action: 'call_log.list', resourceType: 'call_session' })
   @Get('calls')
   async listCalls(@Query('limit') limit?: string) {
-    return { items: await this.telephony.listCalls(limit ? Number(limit) : 100) };
+    return { items: await this.telephony.listCalls(limit ? Number(limit) : 100, scopedDomainId()) };
   }
 
   /**
@@ -583,7 +584,7 @@ export class TelephonyController {
   @Get('config')
   async config(@Req() request: Request) {
     const base = this.resolveBaseUrl(request);
-    const numbers = await this.telephony.listNumbers().catch(() => []);
+    const numbers = await this.telephony.listNumbers(scopedDomainId()).catch(() => []);
     const emergencyNumberConfigured = Boolean((process.env.TELEPHONY_EMERGENCY_NUMBER || '').trim());
     const backupConfigured = Boolean((process.env.TELEPHONY_FALLBACK_AGENT_NUMBER || '').trim());
     const warnings = [

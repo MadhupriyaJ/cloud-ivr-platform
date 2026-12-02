@@ -30,12 +30,12 @@ const Error500Page = () => {
       <div className="text-md text-center text-gray-700 mb-10">
         Server error occurred. Please try again later or &nbsp;
         <a
-          href="https://devs.keenthemes.com"
+          href="/"
           className="text-primary font-medium hover:text-primary-active"
         >
-          Contact Us
+          go to the home page
         </a>
-        &nbsp; for assistance.
+        . If it keeps happening, tell your system administrator.
       </div>
 
       <Link to="/" className="btn btn-primary flex justify-center">

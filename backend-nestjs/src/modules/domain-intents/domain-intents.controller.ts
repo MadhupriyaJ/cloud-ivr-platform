@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { DomainParamGuard } from '../auth/domain-scope';
 import { DomainIntentsService } from './domain-intents.service';
 import { CreateDomainIntentDto } from './dto/create-domain-intent.dto';
 import { UpdateDomainIntentDto } from './dto/update-domain-intent.dto';
@@ -6,6 +7,7 @@ import { CacheService } from '../../common/cache.service';
 import { RequirePermissions } from '../auth/auth.decorators';
 
 @Controller('domains/:domainId/intents')
+@UseGuards(DomainParamGuard)
 @RequirePermissions('ivr_config:read')
 export class DomainIntentsController {
   constructor(

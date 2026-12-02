@@ -131,9 +131,13 @@ export class RecordingsService implements OnModuleInit {
     });
   }
 
-  async list(limit = 100): Promise<Array<CallRecordingEntity & { fromNumber: string; startedCallAt: Date | null }>> {
-    const rows = await this.recordings.find({ where: { deletedAt: IsNull() }, order: { createdAt: 'DESC' }, take: Math.min(Math.max(limit, 1), 500) });
-    const calls = rows.length ? await this.calls.find({ where: { callSid: In(rows.map((row) => row.callSid)) } }) : [];
+  /** Recordings of one domain's calls (null = all). */
+  async list(limit = 100, domainId: string | null = null): Promise<Array<CallRecordingEntity & { fromNumber: string; startedCallAt: Date | null }>> {
+    // Recordings belong to calls, and calls to domains: read more, then keep this domain's.
+    const take = Math.min(Math.max(limit, 1), 500);
+    const candidates = await this.recordings.find({ where: { deletedAt: IsNull() }, order: { createdAt: 'DESC' }, take: domainId ? take * 4 : take });
+    const calls = candidates.length ? await this.calls.find({ where: { callSid: In(candidates.map((row) => row.callSid)) } }) : [];
+    const rows = (domainId ? candidates.filter((row) => sameDomain(calls.find((call) => call.callSid === row.callSid)?.domainId, domainId)) : candidates).slice(0, take);
     const bySid = new Map(calls.map((call) => [call.callSid, call]));
     return rows.map((row) => ({
       ...row,
@@ -141,6 +145,13 @@ export class RecordingsService implements OnModuleInit {
       fromNumber: maskPhone(bySid.get(row.callSid)?.fromNumber),
       startedCallAt: bySid.get(row.callSid)?.startedAt ?? null,
     }));
+  }
+
+  /** Domain of the call a recording belongs to (null if unknown). */
+  async domainOf(recordingId: string): Promise<string | null> {
+    const row = await this.recordings.findOne({ where: { recordingId } });
+    if (!row) return null;
+    return (await this.calls.findOne({ where: { callSid: row.callSid } }))?.domainId ?? null;
   }
 
   /** Audio stream for an authorised user; every access is audited. */
@@ -240,4 +251,8 @@ export class RecordingsService implements OnModuleInit {
       }),
     );
   }
+}
+
+function sameDomain(a: string | null | undefined, b: string): boolean {
+  return Boolean(a) && String(a).toLowerCase() === b.toLowerCase();
 }

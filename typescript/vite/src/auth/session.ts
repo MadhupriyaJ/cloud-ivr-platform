@@ -17,6 +17,8 @@ export type StaffUser = {
   permissions: string[];
   agentId: string | null;
   mustChangePassword: boolean;
+  /** The one domain this user works in; null for the super admin (every domain). */
+  domain: { domainId: string; domainCode: string; displayName: string; organizationName: string; industry: string | null } | null;
 };
 
 type SessionPayload = { accessToken: string; accessTokenExpiresAt: number; user: StaffUser };

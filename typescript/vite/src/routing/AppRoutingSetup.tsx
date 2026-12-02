@@ -14,6 +14,7 @@ import {
   OverviewPage,
   PromptsToolsPage,
   HospitalWorkspacePage,
+  BankingWorkspacePage,
   IvrFlowsPage,
   IvrFlowDetailPage,
   ApiEndpointsPage,
@@ -54,7 +55,7 @@ const AppRoutingSetup = (): ReactElement => {
           <Route path="/account" element={<AccountPage />} />
           <Route path="/ivr/overview" element={guard(['dashboard:read'], <OverviewPage />)} />
           <Route path="/domains" element={guard(['ivr_config:read'], <DomainsPage />)} />
-          <Route path="/domains/new" element={guard(['ivr_config:write'], <DomainConfigPage />)} />
+          <Route path="/domains/new" element={guard(['domains:manage'], <DomainConfigPage />)} />
           <Route path="/domains/:domainId" element={guard(['ivr_config:read'], <DomainDetailPage />)} />
           <Route path="/domains/:domainId/config" element={guard(['ivr_config:read'], <DomainConfigPage />)} />
           <Route path="/domains/:domainId/test" element={guard(['ivr_test:use'], <DomainTestPage />)} />
@@ -66,6 +67,7 @@ const AppRoutingSetup = (): ReactElement => {
           <Route path="/ivr/agents" element={guard(['agents:read'], <AgentsPage />)} />
           <Route path="/ivr/prompts-tools" element={guard(['ivr_config:read'], <PromptsToolsPage />)} />
           <Route path="/ivr/hospital" element={guard(['doctors:read'], <HospitalWorkspacePage />)} />
+          <Route path="/ivr/banking" element={guard(['bank_customers:read'], <BankingWorkspacePage />)} />
           <Route path="/ivr/users" element={guard(['users:read'], <UsersPage />)} />
           <Route path="/ivr/audit-log" element={guard(['audit:read'], <AuditLogPage />)} />
           <Route path="/ivr/recordings" element={guard(['recordings:read'], <RecordingsPage />)} />

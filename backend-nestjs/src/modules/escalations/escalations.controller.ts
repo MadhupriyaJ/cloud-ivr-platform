@@ -9,13 +9,20 @@ import {
 } from './dto/escalation-action.dto';
 import type { EscalationStatus } from './escalation.entity';
 import { CurrentUser, Principal, RequirePermissions } from '../auth/auth.decorators';
-import { roleHasPermissions } from '../auth/permissions';
+import { assertInScope, scopedDomainId } from '../auth/domain-scope';
 import { Audit } from '../audit/audit.interceptor';
 
 @Controller('escalations')
 @RequirePermissions('escalations:read')
 export class EscalationsController {
   constructor(private readonly service: EscalationsService) {}
+
+  /** The escalation, or 404 when it belongs to another domain than the user's. */
+  private async ownEscalation(escalationId: string) {
+    const escalation = await this.service.getById(escalationId);
+    assertInScope(escalation.domainId, 'Escalation');
+    return escalation;
+  }
 
   /** `status=open` (default view for the console), a concrete status, or `all`. */
   @Get()
@@ -30,6 +37,7 @@ export class EscalationsController {
         status,
         agentId,
         conversationId,
+        domainId: scopedDomainId(),
         limit: limit ? Number(limit) : undefined,
       }),
     };
@@ -37,18 +45,20 @@ export class EscalationsController {
 
   @Get('stats')
   async stats() {
-    return this.service.stats();
+    return this.service.stats(scopedDomainId());
   }
 
   @Audit({ action: 'escalation.view', resourceType: 'escalation', idFrom: { param: 'escalationId' } })
   @Get(':escalationId')
   async getOne(@Param('escalationId') escalationId: string) {
-    return this.service.getById(escalationId);
+    return this.ownEscalation(escalationId);
   }
 
   @RequirePermissions('escalations:write')
   @Post()
   async create(@Body() payload: CreateEscalationDto) {
+    // Staff raise escalations only on their own domain's calls.
+    if (scopedDomainId()) assertInScope(await this.service.domainOfConversation(payload.conversationId), 'Conversation');
     return this.service.create(payload);
   }
 
@@ -59,6 +69,7 @@ export class EscalationsController {
     @Param('escalationId') escalationId: string,
     @Body() payload: AssignEscalationDto,
   ) {
+    await this.ownEscalation(escalationId);
     return this.service.assign(escalationId, payload.agentId);
   }
 
@@ -72,13 +83,14 @@ export class EscalationsController {
   ) {
     // An agent accepts as themselves; only supervisors (escalations:manage) accept on someone's behalf.
     let agentId = payload.agentId;
-    if (!roleHasPermissions(principal.role, ['escalations:manage'])) {
+    if (!principal.permissions.includes('escalations:manage')) {
       if (!principal.agentId) throw new ForbiddenException('Your account is not linked to an agent.');
       if (agentId && agentId.toLowerCase() !== principal.agentId.toLowerCase()) {
         throw new ForbiddenException('You can only accept escalations as yourself.');
       }
       agentId = principal.agentId;
     }
+    await this.ownEscalation(escalationId);
     return this.service.accept(escalationId, agentId);
   }
 
@@ -86,6 +98,7 @@ export class EscalationsController {
   @Audit({ action: 'escalation.close', resourceType: 'escalation', idFrom: { param: 'escalationId' } })
   @Post(':escalationId/close')
   async close(@Param('escalationId') escalationId: string, @Body() payload: CloseEscalationDto) {
+    await this.ownEscalation(escalationId);
     return this.service.close(escalationId, payload);
   }
 
@@ -95,6 +108,7 @@ export class EscalationsController {
     @Param('escalationId') escalationId: string,
     @Body() payload: RequeueEscalationDto,
   ) {
+    await this.ownEscalation(escalationId);
     return this.service.requeue(escalationId, payload.reason);
   }
 

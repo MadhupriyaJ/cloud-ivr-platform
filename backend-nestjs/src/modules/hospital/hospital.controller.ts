@@ -141,13 +141,22 @@ export class HospitalController {
     // Same confirmation SMS as an IVR booking (at most once per appointment).
     const sms = await this.reminders
       ?.sendTracked({
-        type: 'appointment_details',
+        type: 'booking_confirmed',
         dedupeKey: `booking_confirmation:${String(appointment.appointmentId).toLowerCase()}`,
         to: appointment.phoneNumber,
         body:
           `${reminderSettings().organizationName}: appointment confirmed with ${appointment.doctorName} (${appointment.departmentName}) on ` +
           `${toDateOnly(appointment.appointmentDate)} at ${toTimeText(appointment.appointmentTime).slice(0, 5)}. ` +
           `Ref ${referenceOf(appointment.appointmentCode)}. To cancel or change, call us.`,
+        vars: {
+          org: reminderSettings().organizationName,
+          patient: appointment.patientName,
+          doctor: appointment.doctorName,
+          department: appointment.departmentName,
+          date: toDateOnly(appointment.appointmentDate),
+          time: toTimeText(appointment.appointmentTime).slice(0, 5),
+          ref: referenceOf(appointment.appointmentCode),
+        },
         patientId: appointment.patientId,
         appointmentId: appointment.appointmentId,
       })

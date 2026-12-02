@@ -1,7 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { AuthService } from '../auth/auth.service';
 import { bearerToken } from '../auth/auth.guard';
-import { roleHasPermissions } from '../auth/permissions';
 import { isProduction } from '../auth/auth-crypto';
 
 /**
@@ -24,7 +23,7 @@ export class MockAccessGuard implements CanActivate {
     if (isDirectLoopback(request)) return true;
 
     const { principal } = await this.auth.authenticate(bearerToken(request.headers?.authorization));
-    if (!principal || !roleHasPermissions(principal.role, ['flows:write'])) {
+    if (!principal || !principal.permissions.includes('flows:write')) {
       throw new UnauthorizedException('Mock APIs are for the flow engine and administrators only.');
     }
     return true;

@@ -35,6 +35,10 @@ export class AgentEntity {
   @Column({ name: 'LastSeenAt', type: 'datetime2', nullable: true })
   lastSeenAt!: Date | null;
 
+  /** Domain whose callers this agent takes (014_domain_rbac.sql). Null = platform pool, any domain. */
+  @Column({ name: 'DomainId', type: 'uniqueidentifier', nullable: true })
+  domainId!: string | null;
+
   @Column({ name: 'IsActive', type: 'bit', default: true })
   isActive!: boolean;
 

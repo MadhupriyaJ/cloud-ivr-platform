@@ -4,11 +4,16 @@ import { KeenIcon } from '@/components';
 import { fetchDomains, removeDomain } from './api';
 import { EmptyRow, IvrPageHeader, IvrToast, useToast } from './admin';
 import type { DomainConfig } from './types';
+import { useAuthContext } from '@/auth';
+import { industryOf } from '@/config/menu.config';
 
 type Toast = { kind: 'success' | 'danger'; text: string } | null;
 
 const DomainsPage = () => {
   const navigate = useNavigate();
+  const { hasPermission } = useAuthContext();
+  // Creating and deleting domains is the super admin's job; domain staff edit their own domain.
+  const canManageDomains = hasPermission('domains:manage');
   const [domains, setDomains] = useState<DomainConfig[]>([]);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<Toast>(null);
@@ -50,21 +55,23 @@ const DomainsPage = () => {
   return (
     <div className="container-fluid grid gap-5">
       <IvrPageHeader
-        title="Domains"
-        description="Manage configured IVR domains, open test sessions, and jump into domain workspaces."
+        title="IVR Setup"
+        description={
+          canManageDomains
+            ? 'Every domain on the platform (hospitals, banks, ...). Each domain has its own IVR, staff and data.'
+            : 'Your domain’s IVR: greeting, languages, intents and rules.'
+        }
         actions={
           <>
             <button className="btn btn-light" onClick={() => void loadDomains()} disabled={busy}>
               Reload
             </button>
-            <button className="btn btn-primary" onClick={() => navigate('/domains/new')}>
-              <KeenIcon icon="plus" className="me-2" />
-              Create Domain
-            </button>
-            <button className="btn btn-success" onClick={() => navigate('/ivr/hospital')}>
-              <KeenIcon icon="hospital" className="me-2" />
-              Hospital Workspace
-            </button>
+            {canManageDomains && (
+              <button className="btn btn-primary" onClick={() => navigate('/domains/new')}>
+                <KeenIcon icon="plus" className="me-2" />
+                Create Domain
+              </button>
+            )}
           </>
         }
       />
@@ -131,13 +138,25 @@ const DomainsPage = () => {
                       >
                         Test
                       </button>
-                      <button
-                        className="btn btn-sm btn-danger"
-                        onClick={() => void onDelete(domain.domain_id)}
-                        disabled={busy}
-                      >
-                        Delete
-                      </button>
+                      {industryOf(domain.industry) === 'healthcare' && hasPermission('doctors:read') && (
+                        <button className="btn btn-sm btn-light" onClick={() => navigate('/ivr/hospital')}>
+                          Workspace
+                        </button>
+                      )}
+                      {industryOf(domain.industry) === 'banking' && hasPermission('bank_customers:read') && (
+                        <button className="btn btn-sm btn-light" onClick={() => navigate('/ivr/banking')}>
+                          Workspace
+                        </button>
+                      )}
+                      {canManageDomains && (
+                        <button
+                          className="btn btn-sm btn-danger"
+                          onClick={() => void onDelete(domain.domain_id)}
+                          disabled={busy}
+                        >
+                          Delete
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>

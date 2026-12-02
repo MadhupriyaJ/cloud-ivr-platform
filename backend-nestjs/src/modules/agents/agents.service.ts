@@ -12,8 +12,10 @@ export class AgentsService {
     private readonly repository: Repository<AgentEntity>,
   ) {}
 
-  async list(): Promise<AgentEntity[]> {
+  /** `domainId` limits the list to that domain's agents (null = all). */
+  async list(domainId: string | null = null): Promise<AgentEntity[]> {
     return this.repository.find({
+      where: domainId ? { domainId } : {},
       order: { availabilityStatus: 'ASC', name: 'ASC' },
     });
   }
@@ -55,10 +57,12 @@ export class AgentsService {
    * then the longest idle — a simple longest-idle-agent distribution that keeps
    * work spread across the team instead of always hitting the first row.
    */
-  async listAvailable(skillGroup?: string): Promise<AgentEntity[]> {
-    const candidates = await this.repository.find({
-      where: { isActive: true, availabilityStatus: In(['available', 'busy']) },
-    });
+  async listAvailable(skillGroup?: string, domainId?: string | null): Promise<AgentEntity[]> {
+    const candidates = (
+      await this.repository.find({
+        where: { isActive: true, availabilityStatus: In(['available', 'busy']) },
+      })
+    ).filter((agent) => servesDomain(agent, domainId));
 
     const normalizedSkill = skillGroup?.trim().toLowerCase();
 
@@ -104,4 +108,14 @@ export class AgentsService {
     agent.lastSeenAt = new Date();
     return this.repository.save(agent);
   }
+}
+
+/**
+ * An agent takes callers of their own domain; an agent without a domain is
+ * the platform's shared pool and takes any domain's callers. A caller with no
+ * known domain goes to any agent.
+ */
+export function servesDomain(agent: { domainId?: string | null }, domainId: string | null | undefined): boolean {
+  if (!agent.domainId || !domainId) return true;
+  return agent.domainId.toLowerCase() === domainId.toLowerCase();
 }

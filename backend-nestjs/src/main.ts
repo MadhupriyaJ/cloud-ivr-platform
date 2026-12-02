@@ -27,7 +27,8 @@ import {
   replyLanguageDirective,
   transcriptionLanguageHint,
 } from './modules/realtime/language-policy';
-import { HospitalToolsService } from './modules/hospital/hospital-tools.service';
+import { DomainToolkitRegistry } from './modules/toolkits/domain-toolkit.registry';
+import type { DomainToolkit } from './modules/realtime/domain-toolkit';
 import { AuthService } from './modules/auth/auth.service';
 import type { Permission } from './modules/auth/permissions';
 import { requestContextMiddleware } from './common/request-context';
@@ -69,7 +70,8 @@ function safeClose(ws: any, code?: number, reason?: string): void {
 }
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, useJsonLogs() ? { logger: new JsonLogger() } : {});
+  // rawBody: webhook signatures (WhatsApp X-Hub-Signature-256) are computed over the exact bytes received.
+  const app = await NestFactory.create(AppModule, { rawBody: true, ...(useJsonLogs() ? { logger: new JsonLogger() } : {}) });
   const port = Number(process.env.PORT || 8010);
   const host = process.env.HOST || '0.0.0.0';
   app.setGlobalPrefix('api');
@@ -94,7 +96,8 @@ async function bootstrap() {
   const telephonyBridge = app.get(TelephonyBridgeService);
   const escalationEvents = app.get(EscalationEventsService);
   const escalationsService = app.get(EscalationsService);
-  const hospitalTools = app.get(HospitalToolsService);
+  // Hospital, banking, ...: the tools of the called domain's industry.
+  const toolkits = app.get(DomainToolkitRegistry);
   const escalationDetector = app.get(EscalationDetectorService);
   const auth = app.get(AuthService);
   const httpServer = app.getHttpServer();
@@ -173,6 +176,7 @@ async function bootstrap() {
     // 24 kHz PCM16 = 48 bytes per millisecond of speech.
     const playback = new AssistantPlayback(48);
     const signals = { fallbackStreak: 0, turnCount: 0, fallbackMessage: '' };
+    let toolkit: DomainToolkit | null = null;
 
     // ── CRITICAL: Add error handler on client ws immediately ──
     // Without this, any error on the client WebSocket (e.g., invalid close
@@ -205,28 +209,33 @@ async function bootstrap() {
     };
 
     try {
-      const started = await realtimeService.startSession(clientId, { domainCode });
+      // Staff test only their own domain's IVR; the super admin any.
+      const started = await realtimeService.startSession(clientId, {
+        domainCode,
+        allowedDomainId: request?.principal?.domainId ?? null,
+      });
       conversationId = started.session.conversationId;
       signals.fallbackMessage = started.fallbackMessage;
       const { url: realtimeUrl, headers } = buildAzureRealtimeConnection();
 
-      // Hospital domains get the booking tools; every domain can escalate.
-      const hospitalLine = hospitalTools.appliesTo(started);
-      if (hospitalLine) {
-        hospitalTools.startSession(clientId, {
+      // The domain's industry decides the tools (hospital: bookings, bank:
+      // balances and cards); every domain can escalate to a person.
+      toolkit = toolkits.forDomain(started);
+      if (toolkit) {
+        toolkit.startSession(clientId, {
           conversationId: started.session.conversationId,
           organizationName: started.organizationName,
         });
       }
-      const tools = hospitalLine
-        ? [...hospitalTools.definitions(), ESCALATE_TO_HUMAN_TOOL]
+      const tools = toolkit
+        ? [...toolkit.definitions(), ESCALATE_TO_HUMAN_TOOL]
         : [ESCALATE_TO_HUMAN_TOOL];
-      const directory = hospitalLine
-        ? await hospitalTools.directoryContext(started.organizationName)
+      const directory = toolkit
+        ? await toolkit.directoryContext(started.organizationName)
         : { instructions: '', vocabulary: '' };
       const baseInstructions = [
         started.instructions,
-        hospitalLine ? hospitalTools.instructions() : '',
+        toolkit ? toolkit.instructions() : '',
         directory.instructions,
         'When the caller asks for a person or you cannot help, call escalate_to_human.',
         languageReminder(),
@@ -249,7 +258,9 @@ async function bootstrap() {
           // Lets the browser show what the assistant is doing.
           safeSend(ws, { type: 'tool_call', name });
           if (name !== ESCALATE_TO_HUMAN_TOOL.name) {
-            const result = await hospitalTools.execute(clientId, name, args);
+            const result = toolkit
+              ? await toolkit.execute(clientId, name, args)
+              : { ok: false, error: `Unknown tool ${name}.` };
             safeSend(ws, { type: 'tool_result', name, result });
             return result;
           }
@@ -322,8 +333,8 @@ async function bootstrap() {
             // Barge-in: the service has already cancelled its reply; the
             // browser stops playback and reports how much was heard.
             toolRunner.onCallerInterrupted();
-            // Lets booking/cancel/reschedule require a "yes" from a later caller turn.
-            hospitalTools.noteCallerTurn(clientId);
+            // Lets bookings, card blocks etc. require a "yes" from a later caller turn.
+            toolkit?.noteCallerTurn(clientId);
             safeSend(ws, { type: 'caller_speech_started', itemId: message.item_id });
             return;
           }
@@ -463,7 +474,7 @@ async function bootstrap() {
 
     ws.on('close', async () => {
       safeClose(realtimeWs);
-      hospitalTools.endSession(clientId);
+      toolkit?.endSession(clientId);
       await realtimeService.unregisterClient(clientId);
       // A caller who leaves before any agent took the request is not waiting
       // any more; free the agent instead of leaving the claim open forever.
@@ -477,9 +488,15 @@ async function bootstrap() {
 
   /* ───────────────────── Agent desk (escalation console) ───────────────────── */
 
-  agentDeskWss.on('connection', (ws: any) => {
+  agentDeskWss.on('connection', (ws: any, request: any) => {
     const subscriberId = randomUUID();
+    // A domain's staff only hear about their own domain's callers and agents.
+    const viewerDomain: string | null = request?.principal?.domainId ?? null;
+    const sameDomain = (domainId: string | null | undefined) =>
+      !viewerDomain || (Boolean(domainId) && String(domainId).toLowerCase() === viewerDomain.toLowerCase());
     const unsubscribe = escalationEvents.subscribe(subscriberId, (event) => {
+      if (event.escalation && !sameDomain(event.escalation.domainId)) return;
+      if (event.agent && !event.escalation && !sameDomain(event.agent.domainId)) return;
       safeSend(ws, event);
     });
 

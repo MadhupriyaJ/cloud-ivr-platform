@@ -156,11 +156,11 @@ export class LabReportAccessService implements OnModuleInit {
     const sent = await this.sms.send(
       patient.phoneNumber,
       `${code} is your one-time code to receive your lab report link. Valid for ${policy.otpTtlMinutes} minutes. Do not share it.`,
-      { templateKey: 'lab_otp' },
+      { templateKey: 'lab_otp', vars: { code } },
     );
     this.audit.record({ action: 'lab_report.otp_requested', resourceType: 'patient', resourceId: patient.patientId, outcome: sent.status === 'sent' ? 'success' : 'failure', category: 'security', actor: { type: 'caller', id: `conversation:${conversationId ?? '-'}` }, metadata: { sms: sent.status } });
     if (sent.status !== 'sent') return { ok: false, error: 'The code could not be sent. Offer a staff member.' };
-    return { ok: true, otp_sent: true, message: 'A 6-digit code was texted to the registered mobile. Ask the caller to read it out.' };
+    return { ok: true, otp_sent: true, message: `A 6-digit code was sent by ${this.sms.channelLabel ?? 'SMS'} to the registered mobile. Ask the caller to read it out.` };
   }
 
   /** Check the code; on success text the report link. */
@@ -198,10 +198,13 @@ export class LabReportAccessService implements OnModuleInit {
       }),
     );
     const link = `${appBaseUrl.replace(/\/+$/, '')}/api/reports/view/${token}`;
-    const sent = await this.sms.send(patient.phoneNumber, `Your lab report link (valid ${policy.linkTtlHours} hours): ${link}`, { templateKey: 'lab_link' });
+    const sent = await this.sms.send(patient.phoneNumber, `Your lab report link (valid ${policy.linkTtlHours} hours): ${link}`, {
+      templateKey: 'lab_link',
+      vars: { hours: policy.linkTtlHours, link },
+    });
     this.audit.record({ action: 'lab_report.link_sent', resourceType: 'patient', resourceId: patient.patientId, outcome: sent.status === 'sent' ? 'success' : 'failure', category: 'data_access', actor: { type: 'caller', id: `conversation:${conversationId ?? '-'}` }, metadata: { sms: sent.status, linkHours: policy.linkTtlHours } });
     if (sent.status !== 'sent') return { ok: false, error: 'The link could not be sent. Offer a staff member.' };
-    return { ok: true, verified: true, link_sent: true, message: 'The secure report link was texted. Do not read any results aloud.' };
+    return { ok: true, verified: true, link_sent: true, message: `The secure report link was sent by ${this.sms.channelLabel ?? 'SMS'}. Do not read any results aloud.` };
   }
 
   /**

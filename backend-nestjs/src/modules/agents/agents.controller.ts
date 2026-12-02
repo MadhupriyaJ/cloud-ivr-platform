@@ -5,7 +5,7 @@ import { UpdateAgentAvailabilityDto, UpdateAgentDto } from './dto/update-agent.d
 import { CacheService } from '../../common/cache.service';
 import { EscalationEventsService } from '../escalations/escalation-events.service';
 import { CurrentUser, Principal, RequirePermissions } from '../auth/auth.decorators';
-import { roleHasPermissions } from '../auth/permissions';
+import { assertInScope, scopedDomainId } from '../auth/domain-scope';
 
 @Controller('agents')
 @RequirePermissions('agents:read')
@@ -18,31 +18,38 @@ export class AgentsController {
 
   @Get()
   async list() {
+    const scope = scopedDomainId();
     return this.cache.getOrSet(
-      'agents:list',
-      async () => ({ items: await this.service.list() }),
+      `agents:list:${scope ?? 'all'}`,
+      async () => ({ items: await this.service.list(scope) }),
       15_000,
     );
   }
 
   @Get('available')
   async listAvailable(@Query('skillGroup') skillGroup?: string) {
-    return { items: await this.service.listAvailable(skillGroup) };
+    const scope = scopedDomainId();
+    const items = await this.service.listAvailable(skillGroup, scope);
+    // A domain user sees their own domain's agents, not the shared pool's people.
+    return { items: scope ? items.filter((agent) => agent.domainId) : items };
   }
 
   @RequirePermissions('agents:write')
   @Post()
   async create(@Body() payload: CreateAgentDto) {
-    const agent = await this.service.create(payload);
-    this.cache.invalidate('agents:list');
+    // A domain admin's agents always belong to their domain; only the super admin picks one (or none: shared pool).
+    const scope = scopedDomainId();
+    const agent = await this.service.create({ ...payload, domainId: scope ?? payload.domainId });
+    this.cache.invalidatePrefix('agents:list');
     return agent;
   }
 
   @RequirePermissions('agents:write')
   @Patch(':agentId')
   async update(@Param('agentId') agentId: string, @Body() payload: UpdateAgentDto) {
+    assertInScope((await this.service.getById(agentId)).domainId, 'Agent');
     const agent = await this.service.update(agentId, payload);
-    this.cache.invalidate('agents:list');
+    this.cache.invalidatePrefix('agents:list');
     return agent;
   }
 
@@ -60,17 +67,19 @@ export class AgentsController {
   ) {
     // Agents set their own presence; supervisors and admins (agents:write) set anyone's.
     const ownAgent = principal.agentId && principal.agentId.toLowerCase() === agentId.toLowerCase();
-    if (!ownAgent && !roleHasPermissions(principal.role, ['agents:write'])) {
+    if (!ownAgent && !principal.permissions.includes('agents:write')) {
       throw new ForbiddenException('You can only change your own availability.');
     }
+    if (!ownAgent) assertInScope((await this.service.getById(agentId)).domainId, 'Agent');
     const agent = await this.service.setAvailability(agentId, payload.availabilityStatus);
-    this.cache.invalidate('agents:list');
+    this.cache.invalidatePrefix('agents:list');
     this.events.publish({
       type: 'agent.presence',
       agent: {
         agentId: agent.agentId,
         name: agent.name,
         availabilityStatus: agent.availabilityStatus,
+        domainId: agent.domainId,
       },
     });
     return agent;

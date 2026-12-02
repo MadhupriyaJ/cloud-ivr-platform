@@ -122,7 +122,7 @@ const bridge = new TelephonyBridgeService(
   { markFallback: async () => undefined, markEmergency: async () => true, attachConversation: async () => undefined, updateCallStatus: async () => undefined, mappingFor: async () => null },
   { abandonIfUnanswered: async () => null },
   new EscalationDetectorService(),
-  { appliesTo: () => false, endSession: () => undefined, startSession: () => undefined, definitions: () => [], directoryContext: async () => ({ instructions: '', vocabulary: '' }), instructions: () => '' },
+  { forDomain: () => null },
   callTelemetry,
 );
 const twilio = new FakeTwilio();

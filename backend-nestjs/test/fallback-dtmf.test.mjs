@@ -246,7 +246,7 @@ function bridgeSetup(supportedLanguages = ['English']) {
     recordAssistantText: async () => undefined,
     unregisterClient: async () => undefined,
   };
-  const tools = { appliesTo: () => false, endSession: () => undefined, startSession: () => undefined, definitions: () => [], directoryContext: async () => ({ instructions: '', vocabulary: '' }), instructions: () => '' };
+  const tools = { forDomain: () => null };
   const bridge = new TelephonyBridgeService(realtime, telephony, escalations, new EscalationDetectorService(), tools);
   return { bridge, log };
 }

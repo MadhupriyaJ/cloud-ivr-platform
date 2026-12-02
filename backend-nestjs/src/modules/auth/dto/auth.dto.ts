@@ -67,6 +67,11 @@ export class CreateUserDto {
   @IsOptional()
   @IsUUID()
   agentId?: string;
+
+  /** Domain the user works in. Super admins choose it; a domain admin's users always join the admin's own domain. */
+  @IsOptional()
+  @IsUUID()
+  domainId?: string;
 }
 
 export class UpdateUserDto {
@@ -86,4 +91,9 @@ export class UpdateUserDto {
   @IsOptional()
   @IsUUID()
   agentId?: string | null;
+
+  /** Move the user to another domain (super admin only). */
+  @IsOptional()
+  @IsUUID()
+  domainId?: string;
 }

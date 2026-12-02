@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
+import { DomainParamGuard } from '../auth/domain-scope';
 import { DomainRulesService } from './domain-rules.service';
 import { CreateDomainRuleDto } from './dto/create-domain-rule.dto';
 import { UpdateDomainRuleDto } from './dto/update-domain-rule.dto';
@@ -6,6 +7,7 @@ import { CacheService } from '../../common/cache.service';
 import { RequirePermissions } from '../auth/auth.decorators';
 
 @Controller('domains/:domainId/rules')
+@UseGuards(DomainParamGuard)
 @RequirePermissions('ivr_config:read')
 export class DomainRulesController {
   constructor(

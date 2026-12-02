@@ -1,6 +1,8 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { TelemetryService } from '../../common/telemetry';
 import { maskPhone } from '../../common/masking';
+import { WhatsAppService } from './whatsapp.service';
+import { templateParams } from './notification-templates';
 
 export type SmsResult =
   | { status: 'sent'; sid: string; to: string }
@@ -8,7 +10,12 @@ export type SmsResult =
   | { status: 'failed'; error: string };
 
 /**
- * Outbound SMS through Twilio's REST API.
+ * Outbound patient messages: WhatsApp (Meta Cloud API) or SMS (Twilio).
+ *
+ * MESSAGING_CHANNEL=whatsapp sends every message as an approved WhatsApp
+ * template (see notification-templates.ts); anything else, or no setting,
+ * sends SMS through Twilio. Callers do not change when the channel does: they
+ * pass the finished text (SMS) and its values (WhatsApp) every time.
  *
  * Never throws: an SMS is a courtesy after a booking, so a missing Twilio
  * setup or a send failure is reported back to the caller of `send` (and on to
@@ -25,7 +32,21 @@ export type SmsResult =
 export class SmsService {
   private readonly logger = new Logger(SmsService.name);
 
-  constructor(@Optional() private readonly telemetry?: TelemetryService) {}
+  constructor(
+    @Optional() private readonly telemetry?: TelemetryService,
+    @Optional() private readonly whatsapp?: WhatsAppService,
+  ) {}
+
+  /** Which channel messages go out on. */
+  get channel(): 'whatsapp' | 'sms' {
+    const wanted = (process.env.MESSAGING_CHANNEL || 'sms').trim().toLowerCase();
+    return wanted === 'whatsapp' && this.whatsapp ? 'whatsapp' : 'sms';
+  }
+
+  /** How the assistant and staff should name the channel. */
+  get channelLabel(): 'WhatsApp' | 'SMS' {
+    return this.channel === 'whatsapp' ? 'WhatsApp' : 'SMS';
+  }
 
   private get config() {
     return {
@@ -37,6 +58,7 @@ export class SmsService {
   }
 
   get isConfigured(): boolean {
+    if (this.channel === 'whatsapp') return Boolean(this.whatsapp?.isConfigured);
     const { accountSid, authToken, from } = this.config;
     return Boolean(accountSid && authToken && from);
   }
@@ -58,7 +80,8 @@ export class SmsService {
    * drop it anyway.
    */
   get requiresDlt(): boolean {
-    return (process.env.SMS_REQUIRE_DLT || '').trim().toLowerCase() === 'true';
+    // DLT is an SMS rule; WhatsApp templates are approved by Meta instead.
+    return this.channel === 'sms' && (process.env.SMS_REQUIRE_DLT || '').trim().toLowerCase() === 'true';
   }
 
   /** Registered DLT template id for a message type, if configured. */
@@ -69,8 +92,9 @@ export class SmsService {
   async send(
     toRaw: string,
     body: string,
-    options: { statusCallback?: string; templateKey?: string } = {},
+    options: { statusCallback?: string; templateKey?: string; vars?: Record<string, string | number | null | undefined> } = {},
   ): Promise<SmsResult> {
+    if (this.channel === 'whatsapp') return this.sendWhatsApp(toRaw, options.templateKey || 'general', options.vars);
     const { accountSid, authToken, from } = this.config;
     if (!this.isConfigured) {
       return { status: 'skipped', reason: 'SMS is not configured (Twilio account, token or sender number missing).' };
@@ -112,5 +136,19 @@ export class SmsService {
       this.logger.warn(`SMS to ${maskPhone(to)} failed — ${String(error)}`);
       return { status: 'failed', error: String(error) };
     }
+  }
+
+  private async sendWhatsApp(toRaw: string, templateKey: string, vars: Record<string, string | number | null | undefined> | undefined): Promise<SmsResult> {
+    if (!this.whatsapp?.isConfigured) {
+      return { status: 'skipped', reason: 'WhatsApp is not configured (access token or phone number id missing).' };
+    }
+    const to = this.toE164(toRaw);
+    if (!to) return { status: 'skipped', reason: `"${maskPhone(toRaw)}" is not a valid mobile number.` };
+    const params = templateParams(templateKey, vars);
+    if (!params) {
+      this.logger.warn(`WhatsApp "${templateKey}" not sent: no template or a value is missing.`);
+      return { status: 'skipped', reason: `No WhatsApp template values for ${templateKey}.` };
+    }
+    return this.whatsapp.sendTemplate(to, templateKey, params);
   }
 }

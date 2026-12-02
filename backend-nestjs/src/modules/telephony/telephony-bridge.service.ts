@@ -16,7 +16,8 @@ import {
   turnDetectionFor,
 } from '../realtime/azure-realtime';
 import { CallLanguageState, languageReminder, replyLanguageDirective, transcriptionLanguageHint } from '../realtime/language-policy';
-import { HospitalToolsService } from '../hospital/hospital-tools.service';
+import { DomainToolkitRegistry } from '../toolkits/domain-toolkit.registry';
+import type { DomainToolkit } from '../realtime/domain-toolkit';
 import { verifyStreamToken } from './stream-token';
 import { AiFailure, classifyHandshakeFailure } from './fallback-policy';
 import { maskPhone } from '../../common/masking';
@@ -105,9 +106,12 @@ export class TelephonyBridgeService {
     private readonly telephonyService: TelephonyService,
     private readonly escalationsService: EscalationsService,
     private readonly detector: EscalationDetectorService,
-    private readonly hospitalTools: HospitalToolsService,
+    private readonly toolkits: DomainToolkitRegistry,
     @Optional() private readonly telemetry?: TelemetryService,
   ) {}
+
+  /** The industry toolkit (hospital, bank, ...) of each live call, by client id. */
+  private readonly callToolkits = new Map<string, DomainToolkit>();
 
   /**
    * Handle one Twilio media-stream websocket for the lifetime of a call.
@@ -130,7 +134,8 @@ export class TelephonyBridgeService {
       if (maxDurationTimer) clearTimeout(maxDurationTimer);
       safeClose(realtimeWs);
       safeClose(twilioWs);
-      this.hospitalTools.endSession(clientId);
+      this.callToolkits.get(clientId)?.endSession(clientId);
+      this.callToolkits.delete(clientId);
       void this.realtimeService.unregisterClient(clientId);
       // Hung up while still waiting in the queue. Assigned escalations are
       // left alone: the stream also ends when the call is transferred.
@@ -390,31 +395,33 @@ export class TelephonyBridgeService {
       .attachConversation(context.callSid, started.session.conversationId)
       .catch(() => undefined);
 
-    // Hospital lines get the booking tools; every line can escalate.
-    const hospitalLine = this.hospitalTools.appliesTo(started);
-    if (hospitalLine) {
-      this.hospitalTools.startSession(clientId, {
+    // The line's industry decides the tools (hospital: bookings, bank:
+    // balances and cards); every line can escalate to a person.
+    const toolkit = this.toolkits.forDomain(started);
+    if (toolkit) {
+      toolkit.startSession(clientId, {
         callerPhone: context.from,
         conversationId: started.session.conversationId,
         organizationName: started.organizationName,
       });
+      this.callToolkits.set(clientId, toolkit);
     }
-    const tools = hospitalLine
-      ? [...this.hospitalTools.definitions(), ESCALATE_TO_HUMAN_TOOL]
-      : [ESCALATE_TO_HUMAN_TOOL];
+    const tools = toolkit ? [...toolkit.definitions(), ESCALATE_TO_HUMAN_TOOL] : [ESCALATE_TO_HUMAN_TOOL];
     const allowedTools = new Set(tools.map((tool) => tool.name));
-    const directory = hospitalLine
-      ? await this.hospitalTools.directoryContext(started.organizationName)
+    const directory = toolkit
+      ? await toolkit.directoryContext(started.organizationName)
       : { instructions: '', vocabulary: '' };
     const menuHint = context.menuIntent
       ? `The caller chose "${context.menuIntent}" from the keypad menu before you answered; start by helping with that.`
       : '';
     const baseInstructions = [
       started.instructions,
-      hospitalLine ? this.hospitalTools.instructions() : '',
+      toolkit ? toolkit.instructions() : '',
       directory.instructions,
       'When you cannot help or the caller asks for a person, call the escalate_to_human function instead of only apologising.',
-      'If the caller describes a medical emergency (chest pain, trouble breathing, unconscious, heavy bleeding, stroke signs, suicide risk), call escalate_to_human with emergency true immediately, without asking more questions.',
+      toolkit?.industry === 'banking'
+        ? 'If the caller reports fraud, money taken without their consent, or a threat to their safety, call escalate_to_human with priority urgent right after any card block they asked for.'
+        : 'If the caller describes a medical emergency (chest pain, trouble breathing, unconscious, heavy bleeding, stroke signs, suicide risk), call escalate_to_human with emergency true immediately, without asking more questions.',
       'The caller is on a phone call; their caller ID is known to the system, so do not ask for their number unless verification fails.',
       'The caller can also press keys: 0 for emergency, 9 for a person.',
       menuHint,
@@ -451,7 +458,7 @@ export class TelephonyBridgeService {
           return { ok: false, error: 'Unknown tool. Use only the tools you were given.' };
         }
         if (name === ESCALATE_TO_HUMAN_TOOL.name) return handlers.onEscalationTool(args);
-        const result = await this.hospitalTools.execute(clientId, name, args);
+        const result = toolkit ? await toolkit.execute(clientId, name, args) : { ok: false, error: `Unknown tool ${name}.` };
         if (result?.system_error) await this.noteToolFailure(clientId, context);
         else context.toolFailures = 0;
         return result;
@@ -526,8 +533,8 @@ export class TelephonyBridgeService {
           // still has buffered and cut the model's copy of the reply to what
           // the caller actually heard.
           toolRunner.onCallerInterrupted();
-          // Lets booking/cancel/reschedule require a "yes" from a later caller turn.
-          this.hospitalTools?.noteCallerTurn?.(clientId);
+          // Lets bookings, card blocks etc. require a "yes" from a later caller turn.
+          this.callToolkits.get(clientId)?.noteCallerTurn(clientId);
           if (context.pendingMarks > 0) {
             const heardMs = context.latestMediaTimestamp - context.itemStartTimestamp;
             const truncate = playback.interrupt(heardMs);

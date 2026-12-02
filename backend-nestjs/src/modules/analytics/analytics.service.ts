@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { scopedDomainId } from '../auth/domain-scope';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { DomainEntity } from '../domains/domain.entity';
@@ -19,12 +20,14 @@ export class AnalyticsService {
     private readonly escalationRepo: Repository<EscalationEntity>,
   ) {}
 
+  /** Figures for the signed-in user's domain only (every domain for the super admin). */
   async getOverview() {
+    const where = this.domainWhere();
     const [domains, conversations, agents, escalations] = await Promise.all([
-      this.domainRepo.find(),
-      this.conversationRepo.find(),
-      this.agentRepo.find(),
-      this.escalationRepo.find(),
+      this.domainRepo.find({ where }),
+      this.conversationRepo.find({ where }),
+      this.agentRepo.find({ where }),
+      this.escalationRepo.find({ where }),
     ]);
 
     const activeDomains = domains.filter((d) => d.isActive).length;
@@ -89,7 +92,7 @@ export class AnalyticsService {
   }
 
   async getConversationTrends() {
-    const conversations = await this.conversationRepo.find({ order: { startedAt: 'ASC' } });
+    const conversations = await this.conversationRepo.find({ where: this.domainWhere(), order: { startedAt: 'ASC' } });
     const dayMap = new Map<string, number>();
     conversations.forEach((c) => {
       const d = new Date(c.startedAt);
@@ -104,8 +107,9 @@ export class AnalyticsService {
   }
 
   async getDomainDistribution() {
-    const conversations = await this.conversationRepo.find();
-    const domains = await this.domainRepo.find();
+    const where = this.domainWhere();
+    const conversations = await this.conversationRepo.find({ where });
+    const domains = await this.domainRepo.find({ where });
     const domainMap = new Map<string, string>();
     domains.forEach((d) => domainMap.set(d.domainCode, d.displayName));
 
@@ -135,6 +139,12 @@ export class AnalyticsService {
         };
       })
       .sort((a, b) => b.count - a.count);
+  }
+
+  /** `{}` for every domain, `{ domainId }` for a domain user (see domain-scope.ts). */
+  private domainWhere(): { domainId?: string } {
+    const scope = scopedDomainId();
+    return scope ? { domainId: scope } : {};
   }
 
   async getHealth() {

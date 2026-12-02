@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useAuthContext } from '@/auth';
 import { useNavigate, useParams } from 'react-router';
 import { Container, KeenIcon } from '@/components';
 import ApexChart from 'react-apexcharts';
@@ -1448,6 +1449,11 @@ const EscalationsPage = () => {
 };
 
 const AgentsPage = () => {
+  const { currentUser } = useAuthContext();
+  // The super admin decides whose callers an agent takes; domain admins' agents join their domain.
+  const superAdmin = currentUser?.role === 'super_admin';
+  const [domains, setDomains] = useState<DomainConfig[]>([]);
+  const [domainId, setDomainId] = useState('');
   const [agents, setAgents] = useState<Agent[]>([]);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<Toast>(null);
@@ -1467,16 +1473,20 @@ const AgentsPage = () => {
     setBusy(true);
     try {
       setAgents(await fetchAgents());
+      if (superAdmin) setDomains(await fetchDomains().catch(() => []));
     } catch (error) {
       setToast({ kind: 'danger', text: `Failed to load agents: ${getErrorText(error)}` });
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [superAdmin]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const domainName = (id?: string | null) =>
+    id ? (domains.find((domain) => domain.domain_uuid?.toLowerCase() === id.toLowerCase())?.display_name ?? 'Other domain') : 'Shared pool';
 
   const onCreate = useCallback(async () => {
     if (!form.name.trim() || !form.email.trim()) return;
@@ -1489,7 +1499,8 @@ const AgentsPage = () => {
         availabilityStatus: form.availabilityStatus,
         phoneNumber: form.phoneNumber || undefined,
         maxConcurrent: form.maxConcurrent,
-        isActive: form.isActive
+        isActive: form.isActive,
+        domainId: superAdmin && domainId ? domainId : undefined
       });
       setForm({
         name: '',
@@ -1507,7 +1518,7 @@ const AgentsPage = () => {
     } finally {
       setBusy(false);
     }
-  }, [form, load]);
+  }, [form, load, superAdmin, domainId]);
 
   return (
     <div className="container-fluid grid gap-5">
@@ -1527,6 +1538,16 @@ const AgentsPage = () => {
             <h3 className="card-title">Add Agent</h3>
           </div>
           <div className="card-body grid gap-3">
+            {superAdmin && (
+              <select className="select" value={domainId} onChange={(event) => setDomainId(event.target.value)}>
+                <option value="">Shared pool (takes callers of every domain)</option>
+                {domains.map((domain) => (
+                  <option key={domain.domain_uuid} value={domain.domain_uuid}>
+                    {domain.display_name} · {domain.organization_name}
+                  </option>
+                ))}
+              </select>
+            )}
             <input className="input" value={form.name} placeholder="Name" onChange={(event) => setForm((prev) => ({ ...prev, name: event.target.value }))} />
             <input className="input" value={form.email} placeholder="Email" onChange={(event) => setForm((prev) => ({ ...prev, email: event.target.value }))} />
             <input className="input" value={form.skillGroup} placeholder="Skill group" onChange={(event) => setForm((prev) => ({ ...prev, skillGroup: event.target.value }))} />
@@ -1586,7 +1607,10 @@ const AgentsPage = () => {
                   <tr key={item.agentId}>
                     <td>{item.name}</td>
                     <td>{item.email}</td>
-                    <td>{item.skillGroup || '-'}</td>
+                    <td>
+                      {item.skillGroup || '-'}
+                      {superAdmin && <div className="text-xs text-gray-600">{domainName(item.domainId)}</div>}
+                    </td>
                     <td className="text-xs">{item.phoneNumber || '-'}</td>
                     <td className="text-xs">
                       {item.activeEscalations ?? 0}/{item.maxConcurrent ?? 1}

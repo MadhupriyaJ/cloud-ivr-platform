@@ -5,6 +5,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Matches,
   Max,
   MaxLength,
@@ -14,6 +15,11 @@ import {
 import type { AgentAvailability } from '../agent.entity';
 
 export class CreateAgentDto {
+  /** Set by the server from the signed-in user's domain; a super admin may choose it. */
+  @IsOptional()
+  @IsUUID()
+  domainId?: string;
+
   @IsString()
   @MinLength(2)
   @MaxLength(120)

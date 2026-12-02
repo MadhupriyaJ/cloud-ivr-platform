@@ -14,6 +14,8 @@ export type RequestContext = {
   path?: string;
   userId?: string;
   role?: string;
+  /** The staff user's domain; null for the super admin (every domain). */
+  domainId?: string | null;
   /** Call identifiers when the work belongs to a phone call rather than an HTTP request. */
   callSid?: string;
   conversationId?: string;
@@ -31,11 +33,12 @@ export function runWithContext<T>(context: Partial<RequestContext>, fn: () => T)
 }
 
 /** Attach the authenticated user to the running request's context. */
-export function setContextUser(userId: string, role: string): void {
+export function setContextUser(userId: string, role: string, domainId: string | null = null): void {
   const store = storage.getStore();
   if (store) {
     store.userId = userId;
     store.role = role;
+    store.domainId = domainId;
   }
 }
 

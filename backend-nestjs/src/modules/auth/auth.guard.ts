@@ -2,7 +2,7 @@ import { CanActivate, ExecutionContext, ForbiddenException, Injectable, Logger, 
 import { Reflector } from '@nestjs/core';
 import { IS_PUBLIC_KEY, PERMISSIONS_KEY, Principal } from './auth.decorators';
 import { AuthService } from './auth.service';
-import { Permission, roleHasPermissions } from './permissions';
+import { Permission } from './permissions';
 import { AuditService } from '../audit/audit.service';
 import { setContextUser } from '../../common/request-context';
 
@@ -48,7 +48,8 @@ export class AuthGuard implements CanActivate {
     }
 
     request.user = principal;
-    setContextUser(principal.userId, principal.role);
+    // Services read the user's domain from here (domain-scope.ts) to filter every query.
+    setContextUser(principal.userId, principal.role, principal.domainId);
 
     const required = this.reflector.getAllAndOverride<Permission[] | undefined>(PERMISSIONS_KEY, targets);
     if (!required) {
@@ -60,7 +61,8 @@ export class AuthGuard implements CanActivate {
       this.deny(principal, route, []);
     }
 
-    if (!roleHasPermissions(principal.role, required!)) this.deny(principal, route, required!);
+    // principal.permissions already reflects the user's domain industry (permissionsFor).
+    if (!required!.every((permission) => principal.permissions.includes(permission))) this.deny(principal, route, required!);
     return true;
   }
 

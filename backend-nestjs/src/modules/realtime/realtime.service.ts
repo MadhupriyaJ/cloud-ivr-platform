@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Socket } from 'socket.io';
 import { ConversationsService } from '../conversations/conversations.service';
 import { DomainIntentsService } from '../domain-intents/domain-intents.service';
@@ -171,7 +171,13 @@ export class RealtimeService {
 
   async startSession(
     clientId: string,
-    payload: { domainCode: string; customerIdentifier?: string; channelType?: string },
+    payload: {
+      domainCode: string;
+      customerIdentifier?: string;
+      channelType?: string;
+      /** A domain staff member may only test their own domain's IVR (undefined/null = any). */
+      allowedDomainId?: string | null;
+    },
   ): Promise<{
     ok: true;
     session: ActiveSession;
@@ -193,6 +199,9 @@ export class RealtimeService {
     industryType: string;
   }> {
     const domain = await this.domainService.getByCode(payload.domainCode);
+    if (payload.allowedDomainId && domain.domainId.toLowerCase() !== payload.allowedDomainId.toLowerCase()) {
+      throw new NotFoundException(`Domain ${payload.domainCode} not found`);
+    }
     const config = await this.loadDomainRealtimeConfig(
       domain.domainId,
       domain.organizationName,

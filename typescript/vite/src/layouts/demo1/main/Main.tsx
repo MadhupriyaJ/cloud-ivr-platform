@@ -46,7 +46,7 @@ const Main = () => {
   return (
     <Fragment>
       <Helmet>
-        <title>{menuItem?.title}</title>
+        <title>{menuItem?.title ? `${menuItem.title} · Cloud IVR` : 'Cloud IVR'}</title>
       </Helmet>
 
       <Sidebar />

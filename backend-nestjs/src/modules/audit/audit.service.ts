@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Between, FindOptionsWhere, LessThan, Repository } from 'typeorm';
+import { Between, FindOptionsWhere, LessThan, Repository, In } from 'typeorm';
 import { AuditLogEntity } from './audit-log.entity';
 import { currentContext } from '../../common/request-context';
 import { sanitizeMetadata } from '../../common/masking';
@@ -28,6 +28,8 @@ export type AuditQuery = {
   from?: Date;
   to?: Date;
   actorId?: string;
+  /** Only actions by these staff users (a domain's people). */
+  actorIds?: string[];
   action?: string;
   resourceType?: string;
   resourceId?: string;
@@ -95,7 +97,12 @@ export class AuditService {
 
   async search(query: AuditQuery): Promise<{ items: AuditLogEntity[]; total: number }> {
     const where: FindOptionsWhere<AuditLogEntity> = {};
-    if (query.actorId) where.actorId = query.actorId;
+    if (query.actorIds) {
+      const allowed = query.actorIds.map((id) => id.toLowerCase());
+      const wanted = query.actorId ? allowed.filter((id) => id === query.actorId!.toLowerCase()) : allowed;
+      // In([]) is invalid SQL; an id that cannot exist matches nothing.
+      where.actorId = In(wanted.length ? wanted : ['00000000-0000-0000-0000-000000000000']);
+    } else if (query.actorId) where.actorId = query.actorId;
     if (query.action) where.actionName = query.action;
     if (query.resourceType) where.entityType = query.resourceType;
     if (query.resourceId) where.entityId = query.resourceId;

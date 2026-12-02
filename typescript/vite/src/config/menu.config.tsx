@@ -1,31 +1,49 @@
 import { type TMenuConfig } from '@/components/menu';
 
 /*
- * Simple menu for the AI voice IVR. Pages that the realtime IVR does not use
- * (Telephony numbers, the old Escalations list, the Flow Engine, the n8n
- * builder and "New Domain") are hidden here only — their routes still work
- * if opened directly, so nothing is deleted.
+ * Menu of the multi-domain IVR platform. Every entry is gated by a permission
+ * (MENU_PERMISSIONS), and the backend grants industry permissions only to
+ * users of a domain of that industry:
+ *
+ *   - Hospital entries need healthcare permissions (doctors:read, ...), so a
+ *     bank's staff never see them; Banking entries need banking permissions.
+ *   - The super admin holds every permission and sees every section.
+ *
+ * Pages the realtime IVR does not use (Telephony numbers, the old Escalations
+ * list, the Flow Engine, the n8n builder) are hidden here only — their routes
+ * still work if opened directly.
  */
 export const MENU_SIDEBAR: TMenuConfig = [
   {
-    title: 'Hospital IVR',
+    title: 'IVR',
     icon: 'phone',
     children: [
       { title: 'Overview', path: '/ivr/overview' },
       { title: 'IVR Test', path: '/ivr/test' },
-      { title: 'Hospital Workspace', path: '/ivr/hospital' },
       { title: 'Conversations', path: '/ivr/conversations' },
       { title: 'Escalation Console', path: '/ivr/escalation-console' },
       { title: 'Call Recordings', path: '/ivr/recordings' },
-      { title: 'Reminders', path: '/ivr/notifications' },
       { title: 'Agents', path: '/ivr/agents' }
     ]
+  },
+  {
+    title: 'Hospital',
+    icon: 'heart',
+    children: [
+      { title: 'Hospital Workspace', path: '/ivr/hospital' },
+      { title: 'Reminders', path: '/ivr/notifications' }
+    ]
+  },
+  {
+    title: 'Banking',
+    icon: 'bank',
+    children: [{ title: 'Banking Workspace', path: '/ivr/banking' }]
   },
   {
     title: 'Settings',
     icon: 'setting',
     children: [
-      { title: 'Domains', path: '/domains' },
+      { title: 'IVR Setup', path: '/domains' },
       { title: 'Intents & Rules', path: '/ivr/intents-rules' },
       { title: 'Prompts & Tools', path: '/ivr/prompts-tools' }
     ]
@@ -47,6 +65,7 @@ export const MENU_MEGA: TMenuConfig = [
   { title: 'Overview', path: '/ivr/overview' },
   { title: 'IVR Test', path: '/ivr/test' },
   { title: 'Hospital Workspace', path: '/ivr/hospital' },
+  { title: 'Banking Workspace', path: '/ivr/banking' },
   { title: 'Escalation Console', path: '/ivr/escalation-console' }
 ];
 
@@ -55,6 +74,7 @@ export const MENU_PERMISSIONS: Record<string, string[]> = {
   '/ivr/overview': ['dashboard:read'],
   '/ivr/test': ['ivr_test:use'],
   '/ivr/hospital': ['doctors:read'],
+  '/ivr/banking': ['bank_customers:read'],
   '/ivr/conversations': ['conversations:read'],
   '/ivr/escalation-console': ['escalations:read'],
   '/ivr/agents': ['agents:read'],
@@ -77,4 +97,12 @@ export function menuForPermissions(menu: TMenuConfig, has: (...permissions: stri
       return !required || has(...required) ? item : null;
     })
     .filter((item): item is NonNullable<typeof item> => Boolean(item) && (!item!.children || item!.children.length > 0));
+}
+
+/** Industry of a domain's industry text, as the backend reads it (permissions.ts industryOf). */
+export function industryOf(industryType: string | null | undefined): 'healthcare' | 'banking' | null {
+  const text = String(industryType || '').trim().toLowerCase();
+  if (['healthcare', 'hospital', 'clinic', 'health'].includes(text)) return 'healthcare';
+  if (['banking', 'bank', 'finance', 'financial'].includes(text)) return 'banking';
+  return null;
 }

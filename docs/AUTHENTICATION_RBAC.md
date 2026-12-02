@@ -34,14 +34,21 @@ endpoint is closed until someone decides who may use it (a warning is logged).
 
 ## Roles
 
-| Role | Can |
-|---|---|
-| Super Admin | Everything, including other Super Admins and `system:manage` (cache, mock APIs). |
-| Hospital Admin | Everything except `system:manage`; manages all users except Super Admins. |
-| Supervisor | Dashboard, test console, transcripts, escalations (incl. assign/dispatch), agents, patients/appointments (read, change appointments), bills, lab report status, recordings (play), notifications (read), audit log. |
-| Call Center Agent | Dashboard, own presence, escalations (accept **as themselves**, close, requeue), transcripts, patients (read), appointments, bills. |
-| Receptionist | Dashboard, patients, appointments, doctor directory (read), bills, lab report status, notifications (read). |
-| Doctor | Dashboard, doctor directory, appointments (read). |
+Every user except the super admin belongs to **one domain** (a hospital, a
+bank, …) and only ever sees that domain. Industry permissions (patients for a
+hospital, customers and cards for a bank) are granted only in a domain of that
+industry. Full model: [DOMAINS_AND_RBAC.md](DOMAINS_AND_RBAC.md).
+
+| Role | Domain | Can |
+|---|---|---|
+| Super Admin | none (all) | Everything in every domain: creates domains, phone numbers, other Super Admins, `system:manage`, global retention. |
+| Hospital Admin | hospital | Everything in their hospital domain except platform settings; manages their domain's users (not Super Admins). |
+| Bank Admin | bank | The same for their bank domain. |
+| Supervisor | any | Dashboard, test console, transcripts, escalations (incl. assign/dispatch), agents, recordings (play), audit log; plus their industry's read/work permissions (appointments or bank service requests). |
+| Call Center Agent | any | Dashboard, own presence, escalations (accept **as themselves**, close, requeue), transcripts; plus patients/appointments (hospital) or customers/service requests (bank). |
+| Receptionist | hospital | Dashboard, patients, appointments, doctor directory (read), bills, lab report status, notifications (read). |
+| Doctor | hospital | Dashboard, doctor directory, appointments (read). |
+| Bank Officer | bank | Dashboard, transcripts, escalations, customers (read), service requests, card blocks. |
 
 The matrix lives in `backend-nestjs/src/modules/auth/permissions.ts`; the
 admin app shows it on **Administration → Users & Roles**. Extra rules in code:

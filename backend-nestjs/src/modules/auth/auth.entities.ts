@@ -55,6 +55,10 @@ export class UserEntity {
   @Column({ name: 'AgentId', type: 'uniqueidentifier', nullable: true })
   agentId!: string | null;
 
+  /** The domain this user works in (014_domain_rbac.sql). Null = platform user (super admin only). */
+  @Column({ name: 'DomainId', type: 'uniqueidentifier', nullable: true })
+  domainId!: string | null;
+
   @Column({ name: 'CreatedAt', type: 'datetime2' })
   createdAt!: Date;
 

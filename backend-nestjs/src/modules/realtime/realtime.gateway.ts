@@ -52,7 +52,11 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     @ConnectedSocket() client: Socket,
   ) {
     if (!client.data?.principal) return { ok: false, error: 'unauthorized' };
-    return this.realtimeService.startSession(client.id, payload);
+    return this.realtimeService.startSession(client.id, {
+      domainCode: payload.domainCode,
+      customerIdentifier: payload.customerIdentifier,
+      allowedDomainId: client.data.principal.domainId,
+    });
   }
 
   @SubscribeMessage('audio:chunk')

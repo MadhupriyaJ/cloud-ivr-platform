@@ -30,21 +30,36 @@ const Layout = () => {
           <div className="flex flex-col p-8 lg:p-16 gap-4">
             <Link to="/">
               <img
-                src={toAbsoluteUrl('/media/app/mini-logo.svg')}
-                className="h-[28px] max-w-none"
-                alt=""
+                src={toAbsoluteUrl('/media/app/default-logo.svg')}
+                className="h-[28px] max-w-none dark:hidden"
+                alt="Cloud IVR"
+              />
+              <img
+                src={toAbsoluteUrl('/media/app/default-logo-dark.svg')}
+                className="h-[28px] max-w-none hidden dark:block"
+                alt="Cloud IVR"
               />
             </Link>
 
             <div className="flex flex-col gap-3">
-              <h3 className="text-2xl font-semibold text-gray-900">Secure Access Portal</h3>
+              <h3 className="text-2xl font-semibold text-gray-900">Cloud IVR staff portal</h3>
               <div className="text-base font-medium text-gray-600">
-                A robust authentication gateway ensuring
-                <br /> secure&nbsp;
-                <span className="text-gray-900 font-semibold">efficient user access</span>
-                &nbsp;to the Metronic
-                <br /> Dashboard interface.
+                One AI voice IVR for every organisation you serve:
+                <br /> hospitals book&nbsp;
+                <span className="text-gray-900 font-semibold">appointments</span>, banks answer
+                <br /> balance and card calls, and callers reach your staff when needed.
               </div>
+              <ul className="flex flex-col gap-2 text-sm text-gray-700 mt-2">
+                <li className="flex items-center gap-2">
+                  <span className="size-1.5 rounded-full bg-primary" /> Test the IVR from the browser
+                </li>
+                <li className="flex items-center gap-2">
+                  <span className="size-1.5 rounded-full bg-primary" /> Each organisation sees only its own calls and data
+                </li>
+                <li className="flex items-center gap-2">
+                  <span className="size-1.5 rounded-full bg-primary" /> Review conversations, recordings and reminders
+                </li>
+              </ul>
             </div>
           </div>
         </div>

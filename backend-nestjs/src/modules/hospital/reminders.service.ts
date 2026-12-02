@@ -7,6 +7,7 @@ import { renderTemplate, optOutIntent } from '../notifications/notification-temp
 import { AuditService } from '../audit/audit.service';
 import { DataProtectionService } from '../data-protection/data-protection.service';
 import { referenceOf } from './booking-reference';
+import { toDateOnly, toTimeText } from './hospital.service';
 import { maskPhone } from '../../common/masking';
 
 @Entity({ name: 'NotificationLog' })
@@ -21,7 +22,7 @@ export class NotificationLogEntity {
   notificationType!: string;
 
   @Column({ name: 'Channel', type: 'nvarchar', length: 10 })
-  channel!: 'sms' | 'voice';
+  channel!: 'sms' | 'whatsapp' | 'voice';
 
   @Column({ name: 'PatientId', type: 'nvarchar', length: 64, nullable: true })
   patientId!: string | null;
@@ -330,10 +331,31 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
     const result = await this.sms.send(item.toNumber || '', item.body || '', {
       statusCallback: this.statusCallbackUrl(),
       templateKey: item.notificationType,
+      vars: this.sms.channel === 'whatsapp' ? await this.reminderVars(item) : undefined,
     });
     if (result.status === 'sent') return { ok: true, sid: result.sid };
     if (result.status === 'skipped') return { ok: false, error: result.reason, permanent: true };
     return { ok: false, error: result.error };
+  }
+
+  /**
+   * WhatsApp needs the reminder's values, not its text: they are read again
+   * from the appointment (and so are current) when the reminder goes out.
+   */
+  private async reminderVars(item: NotificationLogEntity): Promise<Record<string, string> | undefined> {
+    if (!item.appointmentId) return undefined;
+    const appointment: any = await this.hms.getAppointment(item.appointmentId).catch(() => null);
+    if (!appointment) return undefined;
+    const patient = item.patientId && this.hms.getPatient ? await this.hms.getPatient(item.patientId).catch(() => null) : null;
+    return {
+      org: reminderSettings().organizationName,
+      patient: patient?.fullName || appointment.patientName || '',
+      doctor: appointment.doctorName || '',
+      department: appointment.departmentName || '',
+      date: appointment.appointmentDate ? toDateOnly(appointment.appointmentDate) : '',
+      time: appointment.appointmentTime ? toTimeText(appointment.appointmentTime).slice(0, 5) : '',
+      ref: referenceOf(appointment.appointmentCode),
+    };
   }
 
   private async placeCall(item: NotificationLogEntity): Promise<{ ok: true; sid: string } | { ok: false; error: string; permanent?: boolean }> {
@@ -353,6 +375,8 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
     body: string;
     patientId?: string | null;
     appointmentId?: string | null;
+    /** Template values, needed when messages go out on WhatsApp. */
+    vars?: Record<string, string>;
   }): Promise<'sent' | 'already_sent' | 'skipped' | 'failed'> {
     const to = this.sms.toE164(input.to);
     const now = new Date();
@@ -363,12 +387,12 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
         this.log.create({
           dedupeKey: input.dedupeKey,
           notificationType: input.type,
-          channel: 'sms',
+          channel: this.sms.channel ?? 'sms',
           patientId: input.patientId ?? null,
           appointmentId: input.appointmentId ?? null,
           toNumber: to,
           body: input.body.slice(0, 700),
-          dltTemplateId: this.sms.dltTemplateId?.(input.type) ?? null,
+          dltTemplateId: this.sms.channel === 'whatsapp' ? null : (this.sms.dltTemplateId?.(input.type) ?? null),
           status: 'sending',
           statusReason: null,
           providerSid: null,
@@ -389,7 +413,7 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
       await this.log.update({ notificationId: row.notificationId }, { status: 'skipped', statusReason: 'no valid mobile number', updatedAt: now });
       return 'skipped';
     }
-    const result = await this.sms.send(to, input.body, { statusCallback: this.statusCallbackUrl(), templateKey: input.type });
+    const result = await this.sms.send(to, input.body, { statusCallback: this.statusCallbackUrl(), templateKey: input.type, vars: input.vars });
     if (result.status === 'sent') {
       await this.log.update({ notificationId: row.notificationId }, { status: 'sent', providerSid: result.sid, sentAt: new Date(), updatedAt: new Date() });
       return 'sent';

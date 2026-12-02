@@ -77,11 +77,12 @@ function setup() {
   const resetTokens = fakeRepo('resetId');
   const audit = fakeAudit();
   const mail = fakeMail();
-  const service = new AuthService(users, roles, refreshTokens, resetTokens, audit, new RateLimiterService(), mail);
-  return { users, roles, refreshTokens, resetTokens, audit, mail, service };
+  const domains = fakeRepo('domainId');
+  const service = new AuthService(users, roles, refreshTokens, resetTokens, audit, new RateLimiterService(), mail, domains);
+  return { users, roles, refreshTokens, resetTokens, audit, mail, domains, service };
 }
 
-async function addUser(ctx, { email, password, role, isActive = true, agentId = null }) {
+async function addUser(ctx, { email, password, role, isActive = true, agentId = null, domainId = null }) {
   let roleRow = ctx.roles.all().find((r) => r.roleCode === role);
   if (!roleRow) roleRow = await ctx.roles.save({ roleName: role, roleCode: role });
   return ctx.users.save({
@@ -95,6 +96,7 @@ async function addUser(ctx, { email, password, role, isActive = true, agentId = 
     lastLoginAt: null,
     mustChangePassword: false,
     agentId,
+    domainId,
     createdAt: new Date(),
     updatedAt: new Date(),
   });
@@ -102,7 +104,9 @@ async function addUser(ctx, { email, password, role, isActive = true, agentId = 
 
 const PASSWORD = 'Ward-Seven-Desk-99';
 const ctx = setup();
-const agentUser = await addUser(ctx, { email: 'agent@hospital.test', password: PASSWORD, role: 'agent', agentId: randomUUID() });
+// Staff belong to a domain; the agent works for the hospital.
+const hospitalDomain = await ctx.domains.save({ domainCode: 'hospital', displayName: 'Hospital IVR', organizationName: 'City Hospital', industryType: 'healthcare' });
+const agentUser = await addUser(ctx, { email: 'agent@hospital.test', password: PASSWORD, role: 'agent', agentId: randomUUID(), domainId: hospitalDomain.domainId });
 await addUser(ctx, { email: 'admin@hospital.test', password: PASSWORD, role: 'super_admin' });
 
 // valid login

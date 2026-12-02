@@ -6,6 +6,7 @@ import { PromptTemplatesService } from '../prompt-templates/prompt-templates.ser
 import { DomainService } from './domain.service';
 import { CreateDomainDto } from './dto/create-domain.dto';
 import { RequirePermissions } from '../auth/auth.decorators';
+import { assertInScope, inScope, scopedDomainId } from '../auth/domain-scope';
 import { Audit } from '../audit/audit.interceptor';
 
 const CACHE_TTL = 60_000; // 60 seconds for domain list
@@ -253,7 +254,8 @@ export class DomainController {
    */
   @Get()
   async list() {
-    return this.cache.getOrSet('domains:list', async () => {
+    // One cached list for everyone; each user only gets their own domain out of it.
+    const all = await this.cache.getOrSet('domains:list', async () => {
       // Load all data in 3 parallel queries instead of 1 + 2N sequential queries
       const [items, allIntents, allRules] = await Promise.all([
         this.domainService.list(),
@@ -281,17 +283,21 @@ export class DomainController {
         items: await Promise.all(items.map((item) => this.toLegacyDomain(item, intentsMap, rulesMap))),
       };
     }, CACHE_TTL);
+    return { ...all, items: all.items.filter((item: { domain_uuid: string }) => inScope(item.domain_uuid)) };
   }
 
   @Get(':domainCode')
   async getByCode(@Param('domainCode') domainCode: string) {
-    return this.cache.getOrSet(`domains:${domainCode}`, async () => {
+    const domain = await this.cache.getOrSet(`domains:${domainCode}`, async () => {
       const item = await this.domainService.getByCode(domainCode);
       return this.toLegacyDomain(item);
     }, CACHE_TTL);
+    assertInScope(domain.domain_uuid, 'Domain');
+    return domain;
   }
 
-  @RequirePermissions('ivr_config:write')
+  /** New domains (a new hospital, a new bank) are set up by the platform's super admin. */
+  @RequirePermissions('domains:manage')
   @Post('generate')
   async generate(
     @Body()
@@ -331,7 +337,7 @@ export class DomainController {
     return this.toLegacyDomain(created);
   }
 
-  @RequirePermissions('ivr_config:write')
+  @RequirePermissions('domains:manage')
   @Audit({ action: 'ivr_config.domain_create', resourceType: 'domain', category: 'admin' })
   @Post()
   async create(@Body() payload: any) {
@@ -370,11 +376,16 @@ export class DomainController {
   @Audit({ action: 'ivr_config.domain_update', resourceType: 'domain', category: 'admin', idFrom: { param: 'domainCode' } })
   @Put(':domainCode')
   async update(@Param('domainCode') domainCode: string, @Body() payload: any) {
+    const existing = await this.domainService.getByCode(domainCode);
+    assertInScope(existing.domainId, 'Domain');
+    // The code (callers' phone routing) and the industry (which decides what
+    // the domain's users may do) are platform settings: only the super admin changes them.
+    const platformUser = scopedDomainId() === null;
     const updated = await this.domainService.updateByCode(domainCode, {
-      domainCode: payload.domainCode ?? payload.domain_id ?? domainCode,
+      domainCode: platformUser ? (payload.domainCode ?? payload.domain_id ?? domainCode) : domainCode,
       displayName: payload.displayName ?? payload.display_name,
       organizationName: payload.organizationName ?? payload.organization_name,
-      industryType: payload.industryType ?? payload.industry,
+      industryType: platformUser ? (payload.industryType ?? payload.industry) : existing.industryType,
       defaultLanguage: payload.defaultLanguage ?? payload.language,
       supportedLanguages: normalizeLanguages(payload.supportedLanguages ?? payload.supported_languages),
       defaultVoice: payload.defaultVoice ?? payload.voice,
@@ -396,7 +407,7 @@ export class DomainController {
     return this.toLegacyDomain(updated);
   }
 
-  @RequirePermissions('ivr_config:delete')
+  @RequirePermissions('domains:manage')
   @Audit({ action: 'ivr_config.domain_delete', resourceType: 'domain', category: 'admin', idFrom: { param: 'domainCode' } })
   @Delete(':domainCode')
   async remove(@Param('domainCode') domainCode: string) {

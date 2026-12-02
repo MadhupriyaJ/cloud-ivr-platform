@@ -370,6 +370,8 @@ export async function createAgent(payload: {
   phoneNumber?: string;
   maxConcurrent?: number;
   isActive?: boolean;
+  /** Super admin only; a domain admin's agents always join their own domain. */
+  domainId?: string;
 }): Promise<Agent> {
   const agent = await fetchJson<Agent>('/api/agents', {
     method: 'POST',

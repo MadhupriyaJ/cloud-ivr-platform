@@ -74,8 +74,9 @@ export class TelephonyService implements OnModuleInit {
 
   /* ─────────────── Phone number administration ─────────────── */
 
-  async listNumbers(): Promise<PhoneNumberEntity[]> {
-    return this.phoneNumbers.find({ order: { createdAt: 'DESC' } });
+  /** Numbers of one domain (null = all). */
+  async listNumbers(domainId: string | null = null): Promise<PhoneNumberEntity[]> {
+    return this.phoneNumbers.find({ where: domainId ? { domainId } : {}, order: { createdAt: 'DESC' } });
   }
 
   async createNumber(payload: CreatePhoneNumberDto): Promise<PhoneNumberEntity> {
@@ -219,8 +220,9 @@ export class TelephonyService implements OnModuleInit {
     await this.callSessions.save(call);
   }
 
-  async listCalls(limit = 100): Promise<CallSessionEntity[]> {
+  async listCalls(limit = 100, domainId: string | null = null): Promise<CallSessionEntity[]> {
     return this.callSessions.find({
+      where: domainId ? { domainId } : {},
       order: { startedAt: 'DESC' },
       take: Math.min(Math.max(limit, 1), 500),
     });

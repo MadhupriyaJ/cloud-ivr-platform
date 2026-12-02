@@ -173,6 +173,8 @@ export type Agent = {
   maxConcurrent: number;
   lastSeenAt: string | null;
   isActive: boolean;
+  /** Domain whose callers the agent takes; null = shared pool (any domain). */
+  domainId?: string | null;
   createdAt: string;
   updatedAt: string;
 };

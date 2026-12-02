@@ -14,7 +14,7 @@ export type EscalationEvent = {
   type: EscalationEventName;
   at: string;
   escalation?: EscalationEntity;
-  agent?: { agentId: string; name: string; availabilityStatus: string };
+  agent?: { agentId: string; name: string; availabilityStatus: string; domainId?: string | null };
   message?: string;
 };
 

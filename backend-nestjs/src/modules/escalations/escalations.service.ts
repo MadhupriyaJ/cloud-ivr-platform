@@ -18,7 +18,7 @@ import {
 import { CreateEscalationDto } from './dto/create-escalation.dto';
 import { CloseEscalationDto } from './dto/escalation-action.dto';
 import { EscalationEventsService } from './escalation-events.service';
-import { AgentsService } from '../agents/agents.service';
+import { AgentsService, servesDomain } from '../agents/agents.service';
 import { ConversationsService } from '../conversations/conversations.service';
 import { TelemetryService } from '../../common/telemetry';
 
@@ -33,6 +33,8 @@ export type EscalationListFilter = {
   status?: EscalationStatus | 'open' | 'all';
   agentId?: string;
   conversationId?: string;
+  /** Only this domain's escalations (null/undefined = every domain). */
+  domainId?: string | null;
   limit?: number;
 };
 
@@ -158,6 +160,9 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
     if (filter.conversationId) {
       where.conversationId = filter.conversationId;
     }
+    if (filter.domainId) {
+      where.domainId = filter.domainId;
+    }
 
     const items = await this.repository.find({
       where,
@@ -175,6 +180,12 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
       );
     }
     return items;
+  }
+
+  /** Domain of a conversation (null if unknown), for scope checks before raising an escalation. */
+  async domainOfConversation(conversationId: string): Promise<string | null> {
+    const conversation = await this.conversationsService.findById(conversationId).catch(() => null);
+    return conversation?.domainId ?? null;
   }
 
   async getById(escalationId: string): Promise<EscalationEntity> {
@@ -246,7 +257,7 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
 
     // Explicit agent wins; otherwise route by skill group.
     const targetAgentId =
-      payload.assignedAgentId ?? (await this.pickAgent(saved.skillGroup ?? undefined));
+      payload.assignedAgentId ?? (await this.pickAgent(saved.skillGroup ?? undefined, undefined, saved.domainId));
 
     if (targetAgentId) {
       saved = await this.assign(saved.escalationId, targetAgentId);
@@ -267,6 +278,9 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
     }
 
     const agent = await this.agentsService.getById(agentId);
+    if (!servesDomain(agent, escalation.domainId)) {
+      throw new BadRequestException('This agent works for another domain.');
+    }
 
     // Moving an escalation between agents must not leak the previous claim.
     if (escalation.assignedAgentId && escalation.assignedAgentId !== agentId) {
@@ -296,6 +310,7 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
         agentId: agent.agentId,
         name: agent.name,
         availabilityStatus: agent.availabilityStatus,
+        domainId: agent.domainId,
       },
       message: `Assigned to ${agent.name}`,
     });
@@ -333,6 +348,7 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
         agentId: agent.agentId,
         name: agent.name,
         availabilityStatus: agent.availabilityStatus,
+        domainId: agent.domainId,
       },
       message: `${agent.name} accepted the call`,
     });
@@ -420,7 +436,8 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
     return updated;
   }
 
-  async stats(): Promise<{
+  /** Queue figures; `domainId` limits them to one domain (null = all). */
+  async stats(domainId: string | null = null): Promise<{
     open: number;
     queued: number;
     assigned: number;
@@ -430,6 +447,7 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
     avgHandleSeconds: number;
   }> {
     const recent = await this.repository.find({
+      where: domainId ? { domainId } : {},
       order: { escalatedAt: 'DESC' },
       take: 500,
     });
@@ -500,6 +518,7 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
       const agentId = await this.pickAgent(
         escalation.skillGroup ?? undefined,
         this.declinedBy.get(escalation.escalationId),
+        escalation.domainId,
       );
       if (!agentId) {
         continue; // Nobody (else) free for this one; later ones may still fit.
@@ -514,8 +533,9 @@ export class EscalationsService implements OnModuleInit, OnModuleDestroy {
     return dispatched;
   }
 
-  private async pickAgent(skillGroup?: string, exclude?: Set<string>): Promise<string | null> {
-    const candidates = await this.agentsService.listAvailable(skillGroup);
+  /** A free agent of the escalation's domain (or of the shared pool). */
+  private async pickAgent(skillGroup?: string, exclude?: Set<string>, domainId?: string | null): Promise<string | null> {
+    const candidates = await this.agentsService.listAvailable(skillGroup, domainId);
     const choice = candidates.find((agent) => !exclude?.has(agent.agentId.toLowerCase()));
     return choice?.agentId ?? null;
   }

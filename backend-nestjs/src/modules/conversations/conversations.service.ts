@@ -15,8 +15,10 @@ export class ConversationsService {
     private readonly messageRepository: Repository<ConversationMessageEntity>,
   ) {}
 
-  async list(): Promise<ConversationEntity[]> {
+  /** Latest conversations; `domainId` limits them to one domain (null = all). */
+  async list(domainId: string | null = null): Promise<ConversationEntity[]> {
     return this.conversationRepository.find({
+      where: domainId ? { domainId } : {},
       order: { startedAt: 'DESC' },
       take: 100,
     });

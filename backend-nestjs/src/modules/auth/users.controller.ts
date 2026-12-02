@@ -11,8 +11,8 @@ export class UsersController {
   constructor(private readonly users: UsersService) {}
 
   @Get()
-  async list() {
-    return { items: await this.users.list() };
+  async list(@CurrentUser() actor: Principal) {
+    return { items: await this.users.list(actor) };
   }
 
   @Post()

@@ -3,6 +3,7 @@ import type { Response } from 'express';
 import { Readable } from 'stream';
 import { RecordingsService } from './recordings.service';
 import { CurrentUser, Principal, RequirePermissions } from '../auth/auth.decorators';
+import { assertInScope, scopedDomainId } from '../auth/domain-scope';
 import { Audit } from '../audit/audit.interceptor';
 
 /**
@@ -17,7 +18,7 @@ export class RecordingsController {
   @Get()
   @Audit({ action: 'recording.list', resourceType: 'recording' })
   async list(@Query('limit') limit?: string) {
-    return { items: await this.recordings.list(limit ? Number(limit) : 100) };
+    return { items: await this.recordings.list(limit ? Number(limit) : 100, scopedDomainId()) };
   }
 
   @Get(':recordingId/audio')
@@ -35,10 +36,12 @@ export class RecordingsController {
   @RequirePermissions('recordings:delete')
   @HttpCode(204)
   async remove(@Param('recordingId', ParseUUIDPipe) recordingId: string, @CurrentUser() user: Principal) {
+    assertInScope(await this.recordings.domainOf(recordingId), 'Recording');
     await this.recordings.delete(recordingId, user.email);
   }
 
   private async stream(recordingId: string, purpose: 'play' | 'download', response: Response): Promise<void> {
+    assertInScope(await this.recordings.domainOf(recordingId), 'Recording');
     const media = await this.recordings.media(recordingId, purpose);
     response.setHeader('Content-Type', media.contentType);
     response.setHeader('Cache-Control', 'no-store, private');

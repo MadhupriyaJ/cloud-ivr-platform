@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Header, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, Req } from '@nestjs/common';
 import type { Request } from 'express';
 import { IsBoolean, IsOptional } from 'class-validator';
 import { RemindersService, reminderSettings } from '../hospital/reminders.service';
@@ -8,6 +8,8 @@ import { escapeXml, gatherTwiml, sayLinesHangupTwiml } from './twiml';
 import { textLines } from './prompts';
 import { TelephonyService } from './telephony.service';
 import { fallbackTwiml } from './fallback-policy';
+import { WhatsAppService, providerRef } from '../notifications/whatsapp.service';
+import { SmsService } from '../notifications/sms.service';
 
 class PreferencesDto {
   @IsOptional() @IsBoolean() smsOptIn?: boolean;
@@ -25,6 +27,8 @@ export class NotificationsController {
     private readonly reminders: RemindersService,
     private readonly twilio: TwilioService,
     private readonly telephony: TelephonyService,
+    private readonly whatsapp: WhatsAppService,
+    private readonly messaging: SmsService,
   ) {
     // Reminder calls are placed through Twilio; RemindersService lives in the hospital module.
     this.reminders.useVoiceCaller(async (to, notificationId) => {
@@ -44,6 +48,8 @@ export class NotificationsController {
     const settings = reminderSettings();
     return {
       ...settings,
+      channel: this.messaging.channel,
+      whatsappConfigured: this.whatsapp.isConfigured,
       smsConfigured: Boolean(process.env.TWILIO_ACCOUNT_SID && (process.env.TWILIO_SMS_FROM || process.env.TWILIO_CALLER_ID)),
       requireDlt: (process.env.SMS_REQUIRE_DLT || '').trim().toLowerCase() === 'true',
       dltTemplateConfigured: Boolean((process.env.NOTIFY_DLT_TEMPLATE_APPOINTMENT_REMINDER || '').trim()),
@@ -62,6 +68,47 @@ export class NotificationsController {
   @HttpCode(204)
   async preferences(@Param('patientId', ParseUUIDPipe) patientId: string, @Body() body: PreferencesDto) {
     await this.reminders.setPreferences(patientId, body);
+  }
+
+  /* ─────────────── WhatsApp webhook (Meta-signed, no staff token) ─────────────── */
+
+  /** Webhook setup in the Meta app: Meta sends the verify token and expects the challenge back. */
+  @Public()
+  @Get('whatsapp/webhook')
+  @Header('Content-Type', 'text/plain')
+  whatsappVerify(@Query('hub.mode') mode = '', @Query('hub.verify_token') token = '', @Query('hub.challenge') challenge = '') {
+    const echo = this.whatsapp.verifySubscription(mode, token, challenge);
+    if (echo === null) throw new ForbiddenException('Verify token does not match.');
+    return echo;
+  }
+
+  /** Delivery receipts and patient replies (STOP / START). Only Meta-signed requests are read. */
+  @Public()
+  @Post('whatsapp/webhook')
+  @HttpCode(200)
+  async whatsappEvents(@Req() request: Request & { rawBody?: Buffer }, @Body() body: any = {}) {
+    if (!this.whatsapp.isSignedByMeta(request.rawBody, request.headers['x-hub-signature-256'] as string | undefined)) {
+      throw new ForbiddenException('Invalid signature.');
+    }
+    for (const entry of Array.isArray(body?.entry) ? body.entry : []) {
+      for (const change of Array.isArray(entry?.changes) ? entry.changes : []) {
+        const value = change?.value ?? {};
+        for (const status of Array.isArray(value.statuses) ? value.statuses : []) {
+          // read implies delivered; sent is already recorded when the API accepted it.
+          const state = status?.status === 'read' ? 'delivered' : String(status?.status || '');
+          if (state === 'delivered' || state === 'failed') {
+            await this.reminders.onDeliveryStatus(providerRef(String(status.id || '')), state, status?.errors?.[0]?.code ? String(status.errors[0].code) : undefined);
+          }
+        }
+        for (const message of Array.isArray(value.messages) ? value.messages : []) {
+          // WhatsApp sends the number without "+"; a reply may be typed text or a quick-reply button.
+          const from = message?.from ? `+${String(message.from).replace(/\D/g, '')}` : '';
+          const text = message?.type === 'text' ? message.text?.body : message?.type === 'button' ? message.button?.text : null;
+          if (from && text) await this.reminders.onInboundSms(from, String(text));
+        }
+      }
+    }
+    return { ok: true };
   }
 
   /* ─────────────── Twilio callbacks (signed, no staff token) ─────────────── */

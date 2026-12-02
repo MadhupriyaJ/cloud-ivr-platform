@@ -23,6 +23,10 @@ export type Principal = {
   permissions: Permission[];
   sessionId: string;
   agentId: string | null;
+  /** The one domain this user works in; null only for the super admin (all domains). */
+  domainId: string | null;
+  /** Industry of that domain ('healthcare', 'banking'); null for the super admin. */
+  industry: string | null;
 };
 
 export const CurrentUser = createParamDecorator((_: unknown, context: ExecutionContext): Principal | undefined => {

@@ -1,8 +1,11 @@
 # Cloud IVR Platform
 
-AI voice IVR: callers talk (phone via Twilio, or browser) to an Azure OpenAI
-Realtime model configured per business domain (hospital, banking, …). Calls the
-AI cannot handle are escalated to human agents.
+AI voice IVR platform: callers talk (phone via Twilio, or browser) to an Azure
+OpenAI Realtime model configured per business domain (a hospital, a bank, …).
+Each domain gets the voice tools of its industry (hospital: appointments;
+bank: balances, cards, service requests), its own staff, and sees only its own
+data; the super admin runs every domain. Calls the AI cannot handle are
+escalated to human agents of that domain.
 
 | Folder | What |
 |---|---|
@@ -28,14 +31,16 @@ migrations and create the first Super Admin (password typed in your own
 terminal, never stored in a file):
 
 ```powershell
-npm run db:migrate:upgrade   # 006–011: auth, audit, emergency/DTMF, recording, lab links, reminders
+npm run db:migrate:upgrade   # 006–012: auth, audit, emergency/DTMF, recording, lab links, reminders
+npm run db:migrate:domains   # 013–014: demo bank tables, per-domain users and banking roles
 npm run build
 $env:ADMIN_EMAIL="you@hospital.in"; $env:ADMIN_NAME="Your Name"
 $env:ADMIN_PASSWORD = Read-Host -AsSecureString | ConvertFrom-SecureString -AsPlainText
 npm run auth:create-admin; Remove-Item Env:ADMIN_PASSWORD
 ```
 
-Then add other staff from **Administration → Users & Roles**.
+Then add other staff from **Administration → Users & Roles**: pick each
+user's domain (hospital, bank, …) and a role of that domain's industry.
 
 ## Production documentation
 
@@ -44,12 +49,15 @@ Then add other staff from **Administration → Users & Roles**.
 | Status of every phase | [docs/IVR_DEVELOPMENT_TRACKER.md](docs/IVR_DEVELOPMENT_TRACKER.md) |
 | What still has to be done before go-live | [docs/PRODUCTION_READINESS_REPORT.md](docs/PRODUCTION_READINESS_REPORT.md) |
 | Staff login, roles, permissions | [docs/AUTHENTICATION_RBAC.md](docs/AUTHENTICATION_RBAC.md) |
+| Domains, per-domain RBAC, where production systems plug in | [docs/DOMAINS_AND_RBAC.md](docs/DOMAINS_AND_RBAC.md) |
 | Audit trail, masking, retention, DPDP checklist | [docs/AUDIT_AND_DATA_PROTECTION.md](docs/AUDIT_AND_DATA_PROTECTION.md) |
 | Emergency routing and AI-failure fallback | [docs/EMERGENCY_FALLBACK.md](docs/EMERGENCY_FALLBACK.md) |
 | Keypad menu | [docs/DTMF_CONFIGURATION.md](docs/DTMF_CONFIGURATION.md) |
 | Call recording with consent | [docs/CALL_RECORDING.md](docs/CALL_RECORDING.md) |
 | HMS adapter and secure lab reports | [docs/HMS_INTEGRATION.md](docs/HMS_INTEGRATION.md) |
+| Banking IVR and the core banking adapter | [docs/CBS_INTEGRATION.md](docs/CBS_INTEGRATION.md) |
 | Appointment reminders, DLT | [docs/OUTBOUND_NOTIFICATIONS.md](docs/OUTBOUND_NOTIFICATIONS.md) |
+| Patient messages on WhatsApp | [docs/WHATSAPP_SETUP.md](docs/WHATSAPP_SETUP.md) |
 | Deploying, Redis, monitoring, backup, rollback | [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) |
 
 ## Azure keys

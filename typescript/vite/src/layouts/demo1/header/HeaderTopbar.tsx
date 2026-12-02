@@ -1,115 +1,77 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { KeenIcon } from '@/components/keenicons';
-import { toAbsoluteUrl } from '@/utils';
 import { Menu, MenuItem, MenuToggle } from '@/components';
-import { DropdownUser } from '@/partials/dropdowns/user';
-import { DropdownNotifications } from '@/partials/dropdowns/notifications';
-import { DropdownApps } from '@/partials/dropdowns/apps';
-import { DropdownChat } from '@/partials/dropdowns/chat';
-import { ModalSearch } from '@/partials/modals/search/ModalSearch';
+import { DropdownUser, UserInitials } from '@/partials/dropdowns/user';
 import { useLanguage } from '@/i18n';
+import { useAuthContext } from '@/auth';
+import { fetchEscalationStats } from '@/pages/ivr/api';
 
+const STATS_REFRESH_MS = 30_000;
+
+/** Callers waiting for a person, refreshed every 30 seconds (null while unknown). */
+const useWaitingCallers = (enabled: boolean) => {
+  const [waiting, setWaiting] = useState<number | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    const load = () =>
+      fetchEscalationStats()
+        .then((stats) => active && setWaiting(stats.queued))
+        .catch(() => active && setWaiting(null));
+    void load();
+    const timer = setInterval(load, STATS_REFRESH_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [enabled]);
+  return waiting;
+};
+
+const iconButton =
+  'btn btn-icon btn-icon-lg relative size-9 rounded-full hover:bg-primary-light hover:text-primary text-gray-500';
+
+/** Header actions: test the IVR, callers waiting for staff, and the signed-in user. */
 const HeaderTopbar = () => {
   const { isRTL } = useLanguage();
-  const itemChatRef = useRef<any>(null);
-  const itemAppsRef = useRef<any>(null);
+  const { hasPermission, currentUser } = useAuthContext();
   const itemUserRef = useRef<any>(null);
-  const itemNotificationsRef = useRef<any>(null);
-
-  const handleShow = () => {
-    window.dispatchEvent(new Event('resize'));
-  };
-
-  const [searchModalOpen, setSearchModalOpen] = useState(false);
-  const handleOpen = () => setSearchModalOpen(true);
-  const handleClose = () => {
-    setSearchModalOpen(false);
-  };
+  const canTest = hasPermission('ivr_test:use');
+  const canSeeQueue = hasPermission('escalations:read');
+  const waiting = useWaitingCallers(canSeeQueue);
 
   return (
     <div className="flex items-center gap-2 lg:gap-3.5">
-      <button
-        onClick={handleOpen}
-        className="btn btn-icon btn-icon-lg size-9 rounded-full hover:bg-primary-light hover:text-primary text-gray-500"
+      {/* Which organisation this session works in: domain staff see only that domain. */}
+      <span
+        className="badge badge-sm badge-outline hidden md:inline-flex max-w-[260px] truncate"
+        title={currentUser?.domain ? `${currentUser.domain.organizationName} (${currentUser.domain.displayName})` : 'Super admin: all domains'}
       >
-        <KeenIcon icon="magnifier" />
-      </button>
-      <ModalSearch open={searchModalOpen} onOpenChange={handleClose} />
+        {currentUser?.domain ? currentUser.domain.organizationName : 'All domains'}
+      </span>
+      {canTest && (
+        <Link to="/ivr/test" className="btn btn-sm btn-primary hidden sm:inline-flex">
+          <KeenIcon icon="phone" />
+          Test IVR
+        </Link>
+      )}
 
-      <Menu>
-        <MenuItem
-          ref={itemChatRef}
-          onShow={handleShow}
-          toggle="dropdown"
-          trigger="click"
-          dropdownProps={{
-            placement: isRTL() ? 'bottom-start' : 'bottom-end',
-            modifiers: [
-              {
-                name: 'offset',
-                options: {
-                  offset: isRTL() ? [-170, 10] : [170, 10]
-                }
-              }
-            ]
-          }}
+      {canSeeQueue && (
+        <Link
+          to="/ivr/escalation-console"
+          className={iconButton}
+          title={waiting ? `${waiting} caller${waiting === 1 ? '' : 's'} waiting for staff` : 'Escalation console'}
+          aria-label="Callers waiting for staff"
         >
-          <MenuToggle className="btn btn-icon btn-icon-lg size-9 rounded-full hover:bg-primary-light hover:text-primary dropdown-open:bg-primary-light dropdown-open:text-primary text-gray-500">
-            <KeenIcon icon="messages" />
-          </MenuToggle>
-
-          {DropdownChat({ menuTtemRef: itemChatRef })}
-        </MenuItem>
-      </Menu>
-
-      <Menu>
-        <MenuItem
-          ref={itemAppsRef}
-          toggle="dropdown"
-          trigger="click"
-          dropdownProps={{
-            placement: isRTL() ? 'bottom-start' : 'bottom-end',
-            modifiers: [
-              {
-                name: 'offset',
-                options: {
-                  offset: isRTL() ? [-10, 10] : [10, 10]
-                }
-              }
-            ]
-          }}
-        >
-          <MenuToggle className="btn btn-icon btn-icon-lg size-9 rounded-full hover:bg-primary-light hover:text-primary dropdown-open:bg-primary-light dropdown-open:text-primary text-gray-500">
-            <KeenIcon icon="element-11" />
-          </MenuToggle>
-
-          {DropdownApps()}
-        </MenuItem>
-      </Menu>
-
-      <Menu>
-        <MenuItem
-          ref={itemNotificationsRef}
-          toggle="dropdown"
-          trigger="click"
-          dropdownProps={{
-            placement: isRTL() ? 'bottom-start' : 'bottom-end',
-            modifiers: [
-              {
-                name: 'offset',
-                options: {
-                  offset: isRTL() ? [-70, 10] : [70, 10] // [skid, distance]
-                }
-              }
-            ]
-          }}
-        >
-          <MenuToggle className="btn btn-icon btn-icon-lg relative cursor-pointer size-9 rounded-full hover:bg-primary-light hover:text-primary dropdown-open:bg-primary-light dropdown-open:text-primary text-gray-500">
-            <KeenIcon icon="notification-status" />
-          </MenuToggle>
-          {DropdownNotifications({ menuTtemRef: itemNotificationsRef })}
-        </MenuItem>
-      </Menu>
+          <KeenIcon icon="support" />
+          {Boolean(waiting) && (
+            <span className="absolute -top-0.5 -end-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-danger text-white text-2xs font-semibold flex items-center justify-center">
+              {waiting! > 99 ? '99+' : waiting}
+            </span>
+          )}
+        </Link>
+      )}
 
       <Menu>
         <MenuItem
@@ -129,13 +91,9 @@ const HeaderTopbar = () => {
           }}
         >
           <MenuToggle className="btn btn-icon rounded-full">
-            <img
-              className="size-9 rounded-full border-2 border-success shrink-0"
-              src={toAbsoluteUrl('/media/avatars/300-2.png')}
-              alt=""
-            />
+            <UserInitials className="size-9" />
           </MenuToggle>
-          {DropdownUser({ menuItemRef: itemUserRef })}
+          {DropdownUser()}
         </MenuItem>
       </Menu>
     </div>

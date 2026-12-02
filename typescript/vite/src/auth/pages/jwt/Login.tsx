@@ -85,7 +85,7 @@ const Login = () => {
         <div className="text-center mb-2.5">
           <h3 className="text-lg font-semibold text-gray-900 leading-none mb-2.5">Staff sign in</h3>
           <div className="text-2sm text-gray-600">
-            Hospital IVR administration. Accounts are created by your administrator.
+            Cloud IVR administration. Accounts are created by your administrator.
           </div>
         </div>
 

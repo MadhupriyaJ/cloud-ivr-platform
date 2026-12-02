@@ -9,6 +9,7 @@ import { UsersService } from './users.service';
 import { UsersController } from './users.controller';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { RateLimiterService } from '../../common/rate-limiter';
+import { DomainEntity } from '../domains/domain.entity';
 
 /**
  * Staff authentication. Global so websocket handlers and other modules can
@@ -17,7 +18,7 @@ import { RateLimiterService } from '../../common/rate-limiter';
 @Global()
 @Module({
   imports: [
-    TypeOrmModule.forFeature([UserEntity, RoleEntity, RefreshTokenEntity, PasswordResetTokenEntity]),
+    TypeOrmModule.forFeature([UserEntity, RoleEntity, RefreshTokenEntity, PasswordResetTokenEntity, DomainEntity]),
     NotificationsModule,
   ],
   controllers: [AuthController, UsersController],

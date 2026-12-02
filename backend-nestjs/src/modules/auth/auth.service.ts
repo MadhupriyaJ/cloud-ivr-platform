@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { HttpException, HttpStatus, Injectable, Logger, Optional, UnauthorizedException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
 import { Repository } from 'typeorm';
@@ -16,7 +16,8 @@ import {
   verifyPassword,
   verifySignedValue,
 } from './auth-crypto';
-import { permissionsFor, Permission, roleHasPermissions } from './permissions';
+import { industryOf, permissionsFor, Permission } from './permissions';
+import { DomainEntity } from '../domains/domain.entity';
 import type { Principal } from './auth.decorators';
 import { AuditService } from '../audit/audit.service';
 import { RateLimiterService } from '../../common/rate-limiter';
@@ -40,7 +41,12 @@ export type PublicUser = {
   permissions: Permission[];
   agentId: string | null;
   mustChangePassword: boolean;
+  /** The user's domain; null for the super admin, who works across every domain. */
+  domain: UserDomain | null;
 };
+
+/** The domain a staff user belongs to, as the UI needs it. */
+export type UserDomain = { domainId: string; domainCode: string; displayName: string; organizationName: string; industry: string | null };
 
 /** Lockout and limits; overridable for tests and per deployment. */
 export function authPolicy() {
@@ -100,7 +106,30 @@ export class AuthService {
     private readonly audit: AuditService,
     private readonly rateLimiter: RateLimiterService,
     private readonly mail: MailService,
+    @Optional() @InjectRepository(DomainEntity) private readonly domains?: Repository<DomainEntity>,
   ) {}
+
+  private readonly domainCache = new Map<string, { domain: UserDomain | null; expiresAt: number }>();
+
+  /** The user's domain (cached 30 s). Null when the user has none or it no longer exists. */
+  async domainOf(domainId: string | null | undefined): Promise<UserDomain | null> {
+    if (!domainId || !this.domains) return null;
+    const key = domainId.toLowerCase();
+    const cached = this.domainCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.domain;
+    const row = await this.domains.findOne({ where: { domainId } });
+    const domain = row
+      ? {
+          domainId: row.domainId,
+          domainCode: row.domainCode,
+          displayName: row.displayName,
+          organizationName: row.organizationName,
+          industry: industryOf(row.industryType),
+        }
+      : null;
+    this.domainCache.set(key, { domain, expiresAt: Date.now() + PRINCIPAL_CACHE_MS });
+    return domain;
+  }
 
   /* ───────────────────────────── login ───────────────────────────── */
 
@@ -170,7 +199,8 @@ export class AuthService {
     }
 
     const role = await this.roleCodeOf(user.roleId);
-    if (!role || !permissionsFor(role).length) {
+    const userDomain = await this.domainOf(user.domainId);
+    if (!role || !permissionsFor(role, userDomain?.industry).length) {
       this.recordLoginFailure(email, user, 'no_role');
       throw new UnauthorizedException('This account has no valid role. Contact an administrator.');
     }
@@ -344,7 +374,7 @@ export class AuthService {
         accessTokenExpiresAt: access.expiresAt,
         refreshToken,
         refreshTokenExpiresAt: expiresAt.getTime(),
-        user: toPublicUser(user, role),
+        user: toPublicUser(user, role, await this.domainOf(user.domainId)),
       },
     };
   }
@@ -376,6 +406,8 @@ export class AuthService {
       (token) => sameId(token.userId, claims.sub) && !token.revokedAt && token.expiresAt.getTime() > now,
     );
     const role = user ? await this.roleCodeOf(user.roleId) : null;
+    // A super admin works across all domains; everyone else only in their own.
+    const domain = user && role !== 'super_admin' ? await this.domainOf(user.domainId) : null;
 
     const principal: Principal | null =
       user && user.isActive && live && role
@@ -384,9 +416,11 @@ export class AuthService {
             name: user.name,
             email: user.email,
             role,
-            permissions: permissionsFor(role),
+            permissions: permissionsFor(role, domain?.industry),
             sessionId: claims.sid,
             agentId: user.agentId,
+            domainId: role === 'super_admin' ? null : (user.domainId ?? null),
+            industry: domain?.industry ?? null,
           }
         : null;
     if (this.principalCache.size > 5000) this.principalCache.clear();
@@ -404,7 +438,7 @@ export class AuthService {
   async me(principal: Principal): Promise<PublicUser> {
     const user = await this.users.findOne({ where: { userId: principal.userId } });
     if (!user) throw new UnauthorizedException();
-    return toPublicUser(user, principal.role);
+    return toPublicUser(user, principal.role, await this.domainOf(principal.domainId));
   }
 
   /* ───────────────────────────── websocket tickets ───────────────────────────── */
@@ -446,7 +480,7 @@ export class AuthService {
     }
 
     const principal = await this.resolvePrincipal({ sub: claims.u, sid: claims.s });
-    if (!principal || !roleHasPermissions(principal.role, required)) return null;
+    if (!principal || !required.every((permission) => principal.permissions.includes(permission))) return null;
     return principal;
   }
 
@@ -580,14 +614,16 @@ export function normalizeEmail(value: unknown): string {
   return String(value ?? '').trim().toLowerCase().slice(0, 180);
 }
 
-export function toPublicUser(user: UserEntity, role: string): PublicUser {
+export function toPublicUser(user: UserEntity, role: string, domain: UserDomain | null = null): PublicUser {
+  const ownDomain = role === 'super_admin' ? null : domain;
   return {
     id: user.userId,
     name: user.name,
     email: user.email,
     role,
-    permissions: permissionsFor(role),
+    permissions: permissionsFor(role, ownDomain?.industry),
     agentId: user.agentId,
     mustChangePassword: Boolean(user.mustChangePassword),
+    domain: ownDomain,
   };
 }
