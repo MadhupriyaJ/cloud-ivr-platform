@@ -68,72 +68,108 @@ registry and never name an industry.
 ## Where production systems plug in
 
 Today both domains run on **mock data**: the hospital on the platform's own
-hospital tables, the bank on the demo `Bank*` tables. In production the IVR
-talks to the client's own system through **one adapter per industry**. Nothing
-else changes: not the voice tools, not the safety rules, not the UI.
+hospital tables, the bank on the demo `Bank*` tables. In production each
+domain talks to **its own client's system** through one adapter per industry.
+Nothing else changes: not the voice tools, not the safety rules, not the UI.
+
+### Each domain's connection (Integrations page)
+
+The super admin sets each domain's connection under **Settings →
+Integrations** (`integrations:manage`, super admin only). For every call,
+reminder, report link and staff screen, the domain's adapter is chosen in
+this order:
+
+| Order | Source | Used for |
+|---|---|---|
+| 1 | The domain's own connection (table `DomainIntegrations`) | that hospital's HMS / that bank's CBS over HTTPS |
+| 2 | The deployment default in `.env` (`HMS_*`, `CBS_*`) | single-client deployments |
+| 3 | Built-in data | the platform's hospital tables, **limited to that hospital**; the demo bank |
+
+- Secrets (API key, bearer token, OAuth client secret) are encrypted with
+  AES-256-GCM using `INTEGRATION_SECRETS_KEY`. They are never returned by the
+  API: the page only shows which ones are set.
+- A saved change applies at once on that server, and within 30 s on the others.
+- **Test connection** calls the system's health endpoint with the saved settings.
+- A connection that cannot be used is logged, and that domain serves built-in data until it is fixed.
+
+Code: `IntegrationsService` (`src/modules/integrations/`), with
+`HmsAdapters` (`hospital/hms/hms-adapters.ts`) and `CbsAdapters`
+(`banking/cbs/cbs-adapters.ts`) built on `PerDomainAdapters`.
+
+**Onboarding a client whose system speaks our REST contract needs no code
+and no `.env` change:** create the domain, then fill in its connection on the
+Integrations page.
 
 ### Hospital → the hospital's HMS
 
 | | |
 |---|---|
 | Interface the HMS must satisfy | `HmsAdapter` in `backend-nestjs/src/modules/hospital/hms/hms.types.ts` |
-| Mock (today) | `DatabaseHmsAdapter` (`hms/database-hms.adapter.ts`), the platform's `Patients`, `Doctors`, `Appointments`, … tables |
+| Built-in (today) | `DatabaseHmsAdapter` (`hms/database-hms.adapter.ts`): the platform's `Patients`, `Doctors`, `Appointments`, … tables, bound to one hospital |
 | Production adapter | `HttpHmsAdapter` (`hms/http-hms.adapter.ts`), which calls the HMS REST API |
-| Where the choice is made | `createHmsAdapter()` in `hospital/hospital.module.ts` |
-| Switch | `HMS_PROVIDER=http` + `HMS_BASE_URL`, `HMS_AUTH_TYPE`, keys (`.env.example`) |
+| Where the choice is made | `HmsAdapters` (`hms/hms-adapters.ts`) |
 | Contract for the hospital's IT team | [HMS_INTEGRATION.md](HMS_INTEGRATION.md) |
-| Health check | `GET /api/integrations/hms/health` |
+| Health check | `GET /api/integrations/hms/health` (the user's own hospital) |
 
 If the HMS cannot speak that REST contract, write a small integration service
-in front of it that does, or implement `HmsAdapter` directly for its API
-(for example HL7/FHIR) and return it from `createHmsAdapter()`.
+in front of it that does, or implement `HmsAdapter` for its API (for example
+HL7/FHIR) and return it from `HmsAdapters.httpAdapter()` for that domain.
 
 ### Bank → the bank's core banking system (CBS)
 
 | | |
 |---|---|
 | Interface the CBS must satisfy | `CbsAdapter` in `backend-nestjs/src/modules/banking/cbs/cbs.types.ts` |
-| Mock (today) | `MockCbsAdapter` (`cbs/mock-cbs.adapter.ts`), the `Bank*` tables from `013_banking_mock.sql` (in memory until that migration runs) |
+| Built-in (today) | `MockCbsAdapter` (`cbs/mock-cbs.adapter.ts`): the demo `Bank*` tables from `013_banking_mock.sql` (in memory until that migration runs). One shared demo bank, never a real bank's data |
 | Production adapter | `HttpCbsAdapter` (`cbs/http-cbs.adapter.ts`), which calls the bank's CBS / API gateway |
-| Where the choice is made | `createCbsAdapter()` in `banking/banking.module.ts` |
-| Switch | `CBS_PROVIDER=http` + `CBS_BASE_URL`, `CBS_AUTH_TYPE`, keys (`.env.example`) |
+| Where the choice is made | `CbsAdapters` (`cbs/cbs-adapters.ts`) |
 | Contract for the bank's IT team | [CBS_INTEGRATION.md](CBS_INTEGRATION.md) |
 
 Banks usually expose the CBS only through their own API gateway, often with
-mutual TLS and IP allow-listing. `CBS_INTEGRATION.md` lists what to ask the
-bank for.
+IP allow-listing and mutual TLS. **Mutual TLS (a client certificate) is not
+supported by the HTTP adapters yet.** Add it before a bank that requires it
+goes live.
 
-### A misconfigured adapter
+## Each hospital's data
 
-Both factories log an error and fall back to the mock, so the line keeps
-answering. Watch the start-up log and the health endpoint after a change.
+Hospital data on the platform's own tables is kept per hospital:
+
+- Doctors and departments carry `DomainId`.
+- Patients carry `DomainId` (the same mobile at two hospitals is two patients).
+- Appointments belong to their doctor's hospital.
+
+What that means in practice:
+
+- A call reaches only its hospital's doctors and patients.
+- A booking with another hospital's doctor is refused.
+- Reminders go out per hospital, under its own name.
+- Report links read from the hospital that sent them.
+- Hospital Workspace staff see only their hospital. The super admin picks a hospital at the top of the page.
+
+Tests: `backend-nestjs/test/domain-data.test.mjs`.
 
 ## Adding a new domain
 
-1. **Same industry (another hospital or bank):** as super admin, **IVR Setup
-   → Create Domain** with the industry, then add its users (pick the domain)
-   and agents, and map its phone number to the domain.
+1. **Same industry (another hospital or bank):**
+   - as super admin, **IVR Setup → Create Domain** with the industry;
+   - set its connection on **Integrations** (or leave it on built-in data);
+   - add its users (pick the domain) and agents;
+   - map its phone number to the domain.
 2. **New industry (e.g. insurance):**
-   - write its adapter interface, a mock, and an HTTP adapter, as for banking;
+   - write its adapter interface, a mock, an HTTP adapter and a `PerDomainAdapters` subclass, as for banking;
    - write a toolkit implementing `DomainToolkit` and add it to `DomainToolkitRegistry`;
    - add its permissions to `INDUSTRY_PERMISSIONS` and its roles to `ROLE_SCOPE` in `permissions.ts`;
    - add its page and menu entry (`menu.config.tsx`, gated by its permission).
 
-## Known limits (next steps)
-
-- **One HMS and one CBS per deployment.** The adapter settings come from
-  environment variables, so two hospitals on one deployment would share one
-  HMS connection. Per-domain adapter settings (the unused
-  `DomainAdapterConfigs` table is the place) are the next step before a
-  second client of the same industry goes live.
-- The platform's own hospital tables (`Patients`, `Appointments`) have no
-  `DomainId`. That is fine while the mock serves one hospital; with a real
-  HMS per hospital, the data lives in each HMS anyway.
-
 ## Database
 
-`database/mssql/014_domain_rbac.sql` (run with `npm run db:migrate:domains`,
-together with the demo bank `013_banking_mock.sql`):
-- adds `Users.DomainId` and `Agents.DomainId`;
-- adds the Bank Admin and Bank Officer roles;
-- places existing non-super-admin users and agents in the `hospital` domain.
+`npm run db:migrate:domains` runs:
+- `013_banking_mock.sql`: the demo bank tables;
+- `014_domain_rbac.sql`:
+  - adds `Users.DomainId` and `Agents.DomainId`;
+  - adds the Bank Admin and Bank Officer roles;
+  - places existing non-super-admin users and agents in the `hospital` domain;
+- `015_domain_data.sql`:
+  - adds `Patients.DomainId`, `NotificationLog.DomainId` and `ReportAccessLinks.DomainId`;
+  - adds the `DomainIntegrations` table;
+  - places existing rows in the `hospital` domain.

@@ -19,7 +19,7 @@ const { BankingToolsService } = load('modules/banking/banking-tools.service.js')
 const { MockCbsAdapter } = load('modules/banking/cbs/mock-cbs.adapter.js');
 const { HttpCbsAdapter, httpCbsConfigFromEnv } = load('modules/banking/cbs/http-cbs.adapter.js');
 const { CbsError } = load('modules/banking/cbs/cbs.types.js');
-const { createCbsAdapter } = load('modules/banking/banking.module.js');
+const { CbsAdapters } = load('modules/banking/cbs/cbs-adapters.js');
 const { SEED_ACCOUNTS } = load('modules/banking/cbs/mock-bank-seed.js');
 
 const audit = fakeAudit();
@@ -49,7 +49,7 @@ const newCall = (key, context = {}) => {
   ]);
   assert.ok(!names.some((name) => /transfer|pay|upi|neft|imps/i.test(name)), 'no money-movement tool is offered');
   assert.match(tools.instructions(), /net banking/);
-  const context = await tools.directoryContext('Demo Bank');
+  const context = await tools.directoryContext('surface');
   assert.match(context.instructions, /Anna Nagar/);
   assert.match(context.vocabulary, /cheque book/);
   console.log('OK toolkit: banking domains only, no transfer tool');
@@ -246,14 +246,16 @@ const call = newCall('main', { callerPhone: '+919123456780' });
 
 /* 9. Provider selection */
 {
+  // The .env default applies to bank domains without their own connection.
+  const defaultFor = async () => (await new CbsAdapters().forDomain('11111111-1111-1111-1111-111111111111')).provider;
   delete process.env.CBS_PROVIDER;
-  assert.equal(createCbsAdapter(null).provider, 'mock');
+  assert.equal(await defaultFor(), 'mock');
   process.env.CBS_PROVIDER = 'http';
   process.env.CBS_BASE_URL = 'http://cbs.insecure.example';
   process.env.CBS_API_KEY = 'k';
-  assert.equal(createCbsAdapter(null).provider, 'mock', 'misconfigured http falls back to the mock');
+  assert.equal(await defaultFor(), 'mock', 'misconfigured http falls back to the mock');
   process.env.CBS_BASE_URL = 'https://cbs.bank.example';
-  assert.equal(createCbsAdapter(null).provider, 'http');
+  assert.equal(await defaultFor(), 'http');
   delete process.env.CBS_PROVIDER;
   delete process.env.CBS_BASE_URL;
   delete process.env.CBS_API_KEY;
@@ -265,6 +267,58 @@ const call = newCall('main', { callerPhone: '+919123456780' });
   assert.equal(health.ok, true);
   assert.match(health.detail, /memory/, 'missing tables: demo bank from memory');
   console.log('OK provider selection: mock by default, http when configured, memory before the migration');
+}
+
+/* 10. Each bank domain uses its own core banking system */
+{
+  const BANK_A = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const BANK_B = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  // Bank B has its own connection (Integrations page); bank A has none (.env default = mock).
+  let version = 'v1';
+  const listeners = [];
+  const integrations = {
+    onChange: (listener) => listeners.push(listener),
+    connectionFor: async (domainId) =>
+      domainId === BANK_B
+        ? { provider: 'http', version, config: { baseUrl: `https://cbs-b.bank.example/${version}`, authType: 'api_key', apiKey: 'key-b', apiKeyHeader: 'X-Api-Key', timeoutMs: 2000, retries: 0 } }
+        : null,
+  };
+  const adapters = new CbsAdapters(integrations);
+  const requests = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: String(url), headers: init.headers });
+    return new Response(JSON.stringify([{ id: 'CB1', code: 'B-1', fullName: 'Bank B Customer', phone: '+919123456780', status: 'active' }]), { status: 200 });
+  };
+  try {
+    assert.equal((await adapters.forDomain(BANK_A)).provider, 'mock');
+    const b = await adapters.forDomain(BANK_B);
+    assert.equal(b.provider, 'http');
+    assert.equal(await adapters.forDomain(BANK_B), b, 'one adapter per domain, reused');
+
+    const tools = new BankingToolsService(adapters, fakeAudit());
+    tools.startSession('call-a', { conversationId: 'ca', organizationName: 'Bank A', domainId: BANK_A });
+    tools.startSession('call-b', { conversationId: 'cb', organizationName: 'Bank B', domainId: BANK_B });
+    const before = requests.length;
+    await tools.execute('call-a', 'verify_customer', { phone_number: '9123456780' });
+    assert.equal(requests.length, before, "bank A's call never reaches bank B's system");
+    await tools.execute('call-b', 'verify_customer', { phone_number: '9123456780' });
+    assert.ok(requests.length > before, "bank B's call goes to bank B's system");
+    assert.ok(requests.at(-1).url.startsWith('https://cbs-b.bank.example/v1/'));
+    assert.equal(requests.at(-1).headers['X-Api-Key'], 'key-b');
+
+    // A saved change (new version) gives bank B a new adapter.
+    version = 'v2';
+    const changed = await adapters.forDomain(BANK_B);
+    assert.notEqual(changed, b, 'settings change rebuilds the adapter');
+    await changed.findCustomersByPhone('9123456780');
+    assert.ok(requests.at(-1).url.startsWith('https://cbs-b.bank.example/v2/'));
+    listeners.forEach((listener) => listener(BANK_B));
+    assert.notEqual(await adapters.forDomain(BANK_B), changed, 'saving on this instance drops the cached adapter at once');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  console.log("OK per-domain CBS: each bank's calls use its own connection; changes rebuild the adapter");
 }
 
 console.log('\nAll banking checks passed.');

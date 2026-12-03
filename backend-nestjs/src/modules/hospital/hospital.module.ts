@@ -13,6 +13,7 @@ import { HospitalService } from './hospital.service';
 import { HospitalToolsService } from './hospital-tools.service';
 import { DoctorImportService } from './doctor-import.service';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { VerificationModule } from '../verification/verification.module';
 import { DomainEntity } from '../domains/domain.entity';
 import { DomainIntentEntity } from '../domain-intents/domain-intent.entity';
 import { DomainRuleEntity } from '../domain-rules/domain-rule.entity';
@@ -25,12 +26,14 @@ import { LabReportAccessService, OtpChallengeEntity, ReportAccessLinkEntity } fr
 import { HmsHealthController, ReportsController } from './reports.controller';
 import { NotificationLogEntity, RemindersService } from './reminders.service';
 import { DataProtectionModule } from '../data-protection/data-protection.module';
+import { HmsAdapters } from './hms/hms-adapters';
 
 /**
+ * The deployment-default HMS (no specific hospital), used by health checks.
  * HMS_PROVIDER=database (default) uses the platform's own hospital tables;
  * HMS_PROVIDER=http calls an external HMS (docs/HMS_INTEGRATION.md). A broken
  * http configuration falls back to the database adapter with an error log,
- * so calls keep working.
+ * so calls keep working. Each hospital's own adapter comes from HmsAdapters.
  */
 export function createHmsAdapter(hospital: HospitalService, patients: Repository<PatientEntity>): HmsAdapter {
   const logger = new Logger('HmsAdapter');
@@ -49,6 +52,7 @@ export function createHmsAdapter(hospital: HospitalService, patients: Repository
 
 @Module({
   imports: [
+    VerificationModule,
     TypeOrmModule.forFeature([
       DomainEntity,
       DomainIntentEntity,
@@ -76,12 +80,13 @@ export function createHmsAdapter(hospital: HospitalService, patients: Repository
     DoctorImportService,
     LabReportAccessService,
     RemindersService,
+    HmsAdapters,
     {
       provide: HMS_ADAPTER,
       useFactory: createHmsAdapter,
       inject: [HospitalService, getRepositoryToken(PatientEntity)],
     },
   ],
-  exports: [HospitalService, HospitalToolsService, HMS_ADAPTER, RemindersService],
+  exports: [HospitalService, HospitalToolsService, HMS_ADAPTER, HmsAdapters, RemindersService],
 })
 export class HospitalModule {}

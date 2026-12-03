@@ -67,6 +67,8 @@ export function useRealtimeIvr() {
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [toolResults, setToolResults] = useState<ToolResultEvent[]>([]);
   const [assistantSpeaking, setAssistantSpeaking] = useState(false);
+  /** Test mode only (no SMS/WhatsApp provider): the verification code the caller would have received. */
+  const [testCode, setTestCode] = useState<{ mobile: string; code: string } | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -331,6 +333,11 @@ export function useRealtimeIvr() {
           );
           return;
 
+        case 'dev_otp':
+          setTestCode({ mobile: message.mobile, code: message.code });
+          addEvent(`Test mode: verification code for ${message.mobile} is shown above (no SMS/WhatsApp provider).`);
+          return;
+
         case 'escalated':
           addEvent(
             `Staff member requested (${message.status}). Reference ${message.escalationId.slice(0, 8)} — see the Escalation Console.`
@@ -362,6 +369,7 @@ export function useRealtimeIvr() {
 
       setStatus('connecting');
       setToolResults([]);
+      setTestCode(null);
       let mediaStream: MediaStream;
       try {
         // Ask for the microphone first, so a denied permission does not open a session.
@@ -446,6 +454,7 @@ export function useRealtimeIvr() {
   const clearLogs = useCallback(() => {
     setEntries([]);
     setToolResults([]);
+    setTestCode(null);
   }, []);
 
   /** Ask for a human agent for this session ("Talk to a human" button). */
@@ -477,6 +486,7 @@ export function useRealtimeIvr() {
     logs,
     toolResults,
     assistantSpeaking,
+    testCode,
     start,
     stop,
     escalate,

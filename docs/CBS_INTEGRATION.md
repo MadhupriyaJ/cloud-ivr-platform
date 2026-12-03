@@ -7,14 +7,14 @@ in.
 
 ## Where production hooks in
 
-There is exactly one place:
+There is exactly one place, and each bank domain has its own connection:
 
 | What | File |
 |---|---|
 | The contract (interface) | `backend-nestjs/src/modules/banking/cbs/cbs.types.ts` → `CbsAdapter` |
 | Mock bank (today) | `backend-nestjs/src/modules/banking/cbs/mock-cbs.adapter.ts` (`CBS_PROVIDER=mock`) |
 | Real bank (production) | `backend-nestjs/src/modules/banking/cbs/http-cbs.adapter.ts` (`CBS_PROVIDER=http`) |
-| Which one runs | `createCbsAdapter()` in `backend-nestjs/src/modules/banking/banking.module.ts` |
+| Which one runs | `CbsAdapters` in `backend-nestjs/src/modules/banking/cbs/cbs-adapters.ts`: the bank domain's own connection (**Settings → Integrations**), else `CBS_*` in `.env`, else the mock |
 
 The voice tools (`banking-tools.service.ts`) and the staff Bank Workspace
 only ever call `CbsAdapter`. Switching to the bank's system needs no code
@@ -22,12 +22,15 @@ change, only these steps:
 
 1. The bank (or its API gateway / middleware) exposes the REST contract
    below.
-2. Set the `CBS_*` settings and `CBS_PROVIDER=http`.
+2. As super admin, open **Settings → Integrations** for the bank's domain:
+   base URL, authentication and keys, then **Test connection**. (For a
+   single-bank deployment, the `CBS_*` settings with `CBS_PROVIDER=http` in
+   `.env` do the same for every bank domain without its own connection.)
 3. Restart, then check `GET /api/banking/health`.
 
 If the bank's API looks different and cannot be fronted by a gateway, write a
 new class that `implements CbsAdapter` (copy `http-cbs.adapter.ts`) and return
-it from `createCbsAdapter()`. Nothing else changes.
+it from `CbsAdapters.httpAdapter()` for that domain. Nothing else changes.
 
 ## What the IVR does on a bank line
 

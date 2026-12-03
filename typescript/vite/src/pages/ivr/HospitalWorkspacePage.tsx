@@ -3,6 +3,8 @@ import { authFetch } from '@/auth/session';
 import { useNavigate } from 'react-router';
 import { KeenIcon } from '@/components';
 import { DoctorImportPanel } from './DoctorImportPanel';
+import { useAuthContext } from '@/auth';
+import { industryOf } from '@/config/menu.config';
 import {
   bootstrapHospital,
   cancelHospitalAppointment,
@@ -11,6 +13,8 @@ import {
   createHospitalAppointment,
   createHospitalPatient,
   fetchDomain,
+  fetchDomains,
+  selectHospitalDomain,
   fetchAvailableHospitalDoctors,
   fetchHospitalAppointments,
   fetchHospitalBilling,
@@ -124,6 +128,38 @@ const HospitalWorkspacePage = () => {
 
   useToast(toast, () => setToast(null));
 
+  // Every hospital is a domain. Hospital staff always work on their own
+  // hospital; the super admin chooses which hospital this page shows.
+  const { currentUser } = useAuthContext();
+  const superAdmin = currentUser?.role === 'super_admin';
+  const [hospitals, setHospitals] = useState<DomainConfig[]>([]);
+  const [hospitalId, setHospitalId] = useState('');
+  const hospitalCode = superAdmin
+    ? hospitals.find((item) => item.domain_uuid === hospitalId)?.domain_id
+    : currentUser?.domain?.domainCode;
+
+  useEffect(() => {
+    if (!superAdmin) return;
+    void fetchDomains()
+      .then((items) => {
+        const list = items.filter((item) => industryOf(item.industry) === 'healthcare');
+        setHospitals(list);
+        const first = list[0]?.domain_uuid ?? '';
+        selectHospitalDomain(first || null);
+        setHospitalId(first);
+      })
+      .catch(() => setHospitals([]));
+    return () => selectHospitalDomain(null);
+  }, [superAdmin]);
+
+  const onSelectHospital = (domainId: string) => {
+    selectHospitalDomain(domainId || null);
+    setSelectedDepartmentId('');
+    setSelectedDoctorId('');
+    setSlots([]);
+    setHospitalId(domainId);
+  };
+
   const selectedDepartment = useMemo(
     () => departments.find((item) => item.departmentId === selectedDepartmentId) || null,
     [departments, selectedDepartmentId]
@@ -137,11 +173,11 @@ const HospitalWorkspacePage = () => {
 
   const loadHospitalDomain = useCallback(async () => {
     try {
-      setHospitalDomain(await fetchDomain('hospital'));
+      setHospitalDomain(hospitalCode ? await fetchDomain(hospitalCode) : null);
     } catch {
       setHospitalDomain(null);
     }
-  }, []);
+  }, [hospitalCode]);
 
   const loadAppointments = useCallback(
     async (filters?: { departmentId?: string; date?: string; patientCode?: string; phone?: string }) => {
@@ -183,7 +219,8 @@ const HospitalWorkspacePage = () => {
       }
     };
     void run();
-  }, [loadDirectory, loadHospitalDomain]);
+    // hospitalId: the super admin switched hospital.
+  }, [loadDirectory, loadHospitalDomain, hospitalId]);
 
   useEffect(() => {
     const run = async () => {
@@ -495,6 +532,15 @@ const HospitalWorkspacePage = () => {
         description="Use the common IVR platform to manage hospital master data, bookings, follow-up actions, and domain-specific flow testing."
         actions={
           <>
+            {superAdmin && hospitals.length > 0 && (
+              <select className="select select-sm w-64" value={hospitalId} onChange={(event) => onSelectHospital(event.target.value)} aria-label="Hospital">
+                {hospitals.map((item) => (
+                  <option key={item.domain_uuid} value={item.domain_uuid}>
+                    {item.organization_name || item.display_name}
+                  </option>
+                ))}
+              </select>
+            )}
             <button className="btn btn-light" onClick={() => navigate('/domains')}>
               Back to Domains
             </button>

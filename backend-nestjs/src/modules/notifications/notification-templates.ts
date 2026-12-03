@@ -41,7 +41,7 @@ export function renderTemplate(key: TemplateKey, vars: Record<string, string>): 
  *
  * SMS uses the finished text the caller passes instead (DLT, see above).
  */
-export type MessageKey = 'booking_confirmed' | 'appointment_details' | 'appointment_reminder' | 'lab_otp' | 'lab_link';
+export type MessageKey = 'booking_confirmed' | 'appointment_details' | 'appointment_reminder' | 'lab_otp' | 'lab_link' | 'phone_otp';
 
 export const MESSAGE_TEMPLATES: Record<MessageKey, { params: string[]; category: 'UTILITY' | 'AUTHENTICATION'; whatsappText: string }> = {
   booking_confirmed: {
@@ -66,6 +66,12 @@ export const MESSAGE_TEMPLATES: Record<MessageKey, { params: string[]; category:
     params: ['code'],
     category: 'AUTHENTICATION',
     // Authentication templates use Meta's fixed text and a "Copy code" button.
+    whatsappText: '{{1}} is your verification code. For your security, do not share this code.',
+  },
+  phone_otp: {
+    params: ['code'],
+    category: 'AUTHENTICATION',
+    // Proves the caller has the mobile they gave, before bookings or bank queries.
     whatsappText: '{{1}} is your verification code. For your security, do not share this code.',
   },
   lab_link: {

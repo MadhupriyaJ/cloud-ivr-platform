@@ -56,6 +56,23 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+
+/**
+ * The hospital the Hospital Workspace works on. Hospital staff are always
+ * limited to their own hospital by the backend; the super admin picks one
+ * (null = every hospital for lists, the only hospital for changes).
+ */
+let selectedHospital: string | null = null;
+
+export function selectHospitalDomain(domainId: string | null): void {
+  selectedHospital = domainId;
+}
+
+function hospitalPath(path: string): string {
+  if (!selectedHospital) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}domainId=${encodeURIComponent(selectedHospital)}`;
+}
+
 export type WebDoctor = {
   name: string;
   specialization: string;
@@ -86,7 +103,7 @@ export async function searchDoctorsOnWeb(input: {
   city?: string;
   website?: string;
 }): Promise<DoctorWebSearchResult> {
-  return fetchJson<DoctorWebSearchResult>('/api/hospital/doctor-import/search', {
+  return fetchJson<DoctorWebSearchResult>(hospitalPath('/api/hospital/doctor-import/search'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input)
@@ -99,7 +116,7 @@ export async function applyDoctorImport(input: {
   deactivateMissing: boolean;
   organizationName?: string;
 }): Promise<DoctorImportResult> {
-  const result = await fetchJson<DoctorImportResult>('/api/hospital/doctor-import/apply', {
+  const result = await fetchJson<DoctorImportResult>(hospitalPath('/api/hospital/doctor-import/apply'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input)
@@ -589,7 +606,7 @@ export async function bootstrapHospital(payload?: {
   doctorsCreated: number;
   schedulesCreated: number;
 }> {
-  return fetchJson('/api/hospital/bootstrap', {
+  return fetchJson(hospitalPath('/api/hospital/bootstrap'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload ?? {})
@@ -597,12 +614,12 @@ export async function bootstrapHospital(payload?: {
 }
 
 export async function fetchHospitalDepartments(): Promise<HospitalDepartment[]> {
-  return cachedFetch('hospital:departments', () => fetchItems<HospitalDepartment>('/api/hospital/departments'), 120_000);
+  return cachedFetch(`hospital:departments:${selectedHospital ?? 'own'}`, () => fetchItems<HospitalDepartment>(hospitalPath('/api/hospital/departments')), 120_000);
 }
 
 export async function fetchHospitalDoctors(departmentId?: string): Promise<HospitalDoctor[]> {
   const suffix = departmentId ? `?departmentId=${encodeURIComponent(departmentId)}` : '';
-  return fetchItems<HospitalDoctor>(`/api/hospital/doctors${suffix}`);
+  return fetchItems<HospitalDoctor>(hospitalPath(`/api/hospital/doctors${suffix}`));
 }
 
 export async function fetchAvailableHospitalDoctors(args?: {
@@ -613,7 +630,7 @@ export async function fetchAvailableHospitalDoctors(args?: {
   if (args?.departmentId) params.set('departmentId', args.departmentId);
   if (args?.date) params.set('date', args.date);
   const suffix = params.toString() ? `?${params.toString()}` : '';
-  return fetchItems<HospitalDoctor>(`/api/hospital/doctors/available${suffix}`);
+  return fetchItems<HospitalDoctor>(hospitalPath(`/api/hospital/doctors/available${suffix}`));
 }
 
 export async function fetchHospitalDoctorSlots(
@@ -621,8 +638,7 @@ export async function fetchHospitalDoctorSlots(
   date?: string
 ): Promise<HospitalSchedule[]> {
   const suffix = date ? `?date=${encodeURIComponent(date)}` : '';
-  return fetchItems<HospitalSchedule>(
-    `/api/hospital/doctors/${encodeURIComponent(doctorId)}/slots${suffix}`
+  return fetchItems<HospitalSchedule>(hospitalPath(`/api/hospital/doctors/${encodeURIComponent(doctorId)}/slots${suffix}`)
   );
 }
 
@@ -635,7 +651,7 @@ export async function createHospitalPatient(payload: {
   addressLine?: string;
   emergencyContact?: string;
 }): Promise<HospitalPatient> {
-  return fetchJson('/api/hospital/patients', {
+  return fetchJson(hospitalPath('/api/hospital/patients'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
@@ -649,7 +665,7 @@ export async function lookupHospitalPatient(args: {
   const params = new URLSearchParams();
   if (args.patientCode) params.set('patientCode', args.patientCode);
   if (args.phone) params.set('phone', args.phone);
-  return fetchJson<HospitalPatient | null>(`/api/hospital/patients/lookup?${params.toString()}`);
+  return fetchJson<HospitalPatient | null>(hospitalPath(`/api/hospital/patients/lookup?${params.toString()}`));
 }
 
 export async function createHospitalAppointment(payload: {
@@ -664,7 +680,7 @@ export async function createHospitalAppointment(payload: {
   conversationId?: string;
   patientName?: string;
 }): Promise<HospitalAppointment> {
-  return fetchJson('/api/hospital/appointments', {
+  return fetchJson(hospitalPath('/api/hospital/appointments'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
@@ -678,8 +694,7 @@ export async function verifyHospitalAppointment(args: {
   const params = new URLSearchParams();
   if (args.patientCode) params.set('patientCode', args.patientCode);
   if (args.phone) params.set('phone', args.phone);
-  return fetchJson<HospitalAppointment | null>(
-    `/api/hospital/appointments/verify?${params.toString()}`
+  return fetchJson<HospitalAppointment | null>(hospitalPath(`/api/hospital/appointments/verify?${params.toString()}`)
   );
 }
 
@@ -690,7 +705,7 @@ export async function fetchHospitalBilling(args: {
   const params = new URLSearchParams();
   if (args.patientCode) params.set('patientCode', args.patientCode);
   if (args.phone) params.set('phone', args.phone);
-  return fetchItems<HospitalBilling>(`/api/hospital/billing?${params.toString()}`);
+  return fetchItems<HospitalBilling>(hospitalPath(`/api/hospital/billing?${params.toString()}`));
 }
 
 export async function fetchHospitalLabReports(args: {
@@ -700,7 +715,7 @@ export async function fetchHospitalLabReports(args: {
   const params = new URLSearchParams();
   if (args.patientCode) params.set('patientCode', args.patientCode);
   if (args.phone) params.set('phone', args.phone);
-  return fetchItems<HospitalLabReport>(`/api/hospital/lab-reports?${params.toString()}`);
+  return fetchItems<HospitalLabReport>(hospitalPath(`/api/hospital/lab-reports?${params.toString()}`));
 }
 
 export async function fetchHospitalAppointments(args?: {
@@ -717,14 +732,14 @@ export async function fetchHospitalAppointments(args?: {
   if (args?.patientCode) params.set('patientCode', args.patientCode);
   if (args?.phone) params.set('phone', args.phone);
   const suffix = params.toString() ? `?${params.toString()}` : '';
-  return fetchItems<HospitalAppointment>(`/api/hospital/appointments${suffix}`);
+  return fetchItems<HospitalAppointment>(hospitalPath(`/api/hospital/appointments${suffix}`));
 }
 
 export async function rescheduleHospitalAppointment(
   appointmentId: string,
   payload: { appointmentDate: string; appointmentTime: string }
 ): Promise<HospitalAppointment> {
-  return fetchJson(`/api/hospital/appointments/${encodeURIComponent(appointmentId)}/reschedule`, {
+  return fetchJson(hospitalPath(`/api/hospital/appointments/${encodeURIComponent(appointmentId)}/reschedule`), {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
@@ -734,7 +749,7 @@ export async function rescheduleHospitalAppointment(
 export async function cancelHospitalAppointment(
   appointmentId: string
 ): Promise<HospitalAppointment> {
-  return fetchJson(`/api/hospital/appointments/${encodeURIComponent(appointmentId)}/cancel`, {
+  return fetchJson(hospitalPath(`/api/hospital/appointments/${encodeURIComponent(appointmentId)}/cancel`), {
     method: 'PUT'
   });
 }

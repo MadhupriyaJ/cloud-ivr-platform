@@ -1,7 +1,13 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Column, Entity, FindOptionsWhere, LessThan, LessThanOrEqual, PrimaryGeneratedColumn, Repository } from 'typeorm';
-import { HMS_ADAPTER, HmsAdapter, HmsReminderRow } from './hms/hms.types';
+import { HmsAdapter, HmsReminderRow } from './hms/hms.types';
+import { HmsAdapters } from './hms/hms-adapters';
+import { AdapterDirectory, asDirectory } from '../integrations/per-domain-adapters';
+import { scopedDomainId } from '../auth/domain-scope';
+
+/** HMS adapters per hospital; `hospitals` lists them (absent in single-adapter tests: one unnamed hospital). */
+type HmsSource = HmsAdapter | (AdapterDirectory<HmsAdapter> & { hospitals?(): Promise<Array<{ domainId: string; organizationName: string }>> });
 import { SmsService } from '../notifications/sms.service';
 import { renderTemplate, optOutIntent } from '../notifications/notification-templates';
 import { AuditService } from '../audit/audit.service';
@@ -20,6 +26,10 @@ export class NotificationLogEntity {
 
   @Column({ name: 'NotificationType', type: 'nvarchar', length: 40 })
   notificationType!: string;
+
+  /** Hospital (domain) the message is about (015_domain_data.sql); its staff see it, others do not. */
+  @Column({ name: 'DomainId', type: 'uniqueidentifier', nullable: true })
+  domainId!: string | null;
 
   @Column({ name: 'Channel', type: 'nvarchar', length: 10 })
   channel!: 'sms' | 'whatsapp' | 'voice';
@@ -151,11 +161,23 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
 
   constructor(
     @InjectRepository(NotificationLogEntity) private readonly log: Repository<NotificationLogEntity>,
-    @Inject(HMS_ADAPTER) private readonly hms: HmsAdapter,
+    @Inject(HmsAdapters) hms: HmsSource,
     private readonly sms: SmsService,
     private readonly audit: AuditService,
     @Optional() private readonly dataProtection?: DataProtectionService,
-  ) {}
+  ) {
+    this.source = hms;
+    this.hmsDirectory = asDirectory<HmsAdapter>(hms as HmsAdapter);
+  }
+
+  private readonly source: HmsSource;
+  private readonly hmsDirectory: AdapterDirectory<HmsAdapter>;
+
+  /** Every hospital to send reminders for, each through its own HMS. */
+  private async hospitals(settings: ReminderSettings): Promise<Array<{ domainId: string | null; organizationName: string }>> {
+    const list = (this.source as { hospitals?: () => Promise<Array<{ domainId: string; organizationName: string }>> }).hospitals;
+    return list ? list.call(this.source) : [{ domainId: null, organizationName: settings.organizationName }];
+  }
 
   onModuleInit(): void {
     this.dataProtection?.registerPurger('notification_log', async (cutoff) => (await this.log.delete({ createdAt: LessThan(cutoff) })).affected ?? 0);
@@ -204,13 +226,26 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
     const local = new Date(now.getTime() + settings.utcOffsetMinutes * 60_000);
     const from = local.toISOString().slice(0, 10);
     const until = new Date(local.getTime() + (Math.max(...settings.offsetsHours) / 24 + 1) * 86_400_000).toISOString().slice(0, 10);
-    const rows = await this.hms.listAppointmentsForReminders(from, until);
     let created = 0;
-    for (const row of rows) created += await this.scheduleFor(row, now, settings);
+    for (const hospital of await this.hospitals(settings)) {
+      // One hospital's HMS failing must not stop the others' reminders.
+      try {
+        const hms = await this.hmsDirectory.forDomain(hospital.domainId);
+        const rows = await hms.listAppointmentsForReminders(from, until);
+        for (const row of rows) created += await this.scheduleFor(row, now, settings, hospital);
+      } catch (error) {
+        this.logger.error(`Reminders for ${hospital.organizationName} failed: ${String(error)}`);
+      }
+    }
     return created;
   }
 
-  private async scheduleFor(row: HmsReminderRow, now: Date, settings: ReminderSettings): Promise<number> {
+  private async scheduleFor(
+    row: HmsReminderRow,
+    now: Date,
+    settings: ReminderSettings,
+    hospital: { domainId: string | null; organizationName: string },
+  ): Promise<number> {
     const at = appointmentInstant(row.appointmentDate, row.appointmentTime, settings.utcOffsetMinutes);
     if (at.getTime() - LAST_CALL_MS <= now.getTime()) return 0;
     // Offsets already due; only the nearest one is sent, the others are marked superseded.
@@ -250,7 +285,7 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
         }
 
         const rendered = renderTemplate('appointment_reminder', {
-          org: settings.organizationName,
+          org: hospital.organizationName,
           doctor: row.doctorName,
           department: row.departmentName,
           date: row.appointmentDate,
@@ -262,6 +297,7 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
             this.log.create({
               dedupeKey: key,
               notificationType: 'appointment_reminder',
+              domainId: hospital.domainId,
               channel,
               patientId: row.patientId,
               appointmentId: row.appointmentId,
@@ -344,11 +380,14 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
    */
   private async reminderVars(item: NotificationLogEntity): Promise<Record<string, string> | undefined> {
     if (!item.appointmentId) return undefined;
-    const appointment: any = await this.hms.getAppointment(item.appointmentId).catch(() => null);
+    const hms = await this.hmsDirectory.forDomain(item.domainId);
+    const appointment: any = await hms.getAppointment(item.appointmentId).catch(() => null);
     if (!appointment) return undefined;
-    const patient = item.patientId && this.hms.getPatient ? await this.hms.getPatient(item.patientId).catch(() => null) : null;
+    const patient = item.patientId && hms.getPatient ? await hms.getPatient(item.patientId).catch(() => null) : null;
+    const settings = reminderSettings();
+    const hospital = (await this.hospitals(settings)).find((entry) => entry.domainId && item.domainId && entry.domainId.toLowerCase() === item.domainId.toLowerCase());
     return {
-      org: reminderSettings().organizationName,
+      org: hospital?.organizationName ?? settings.organizationName,
       patient: patient?.fullName || appointment.patientName || '',
       doctor: appointment.doctorName || '',
       department: appointment.departmentName || '',
@@ -375,6 +414,8 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
     body: string;
     patientId?: string | null;
     appointmentId?: string | null;
+    /** Hospital (domain) the message is about. */
+    domainId?: string | null;
     /** Template values, needed when messages go out on WhatsApp. */
     vars?: Record<string, string>;
   }): Promise<'sent' | 'already_sent' | 'skipped' | 'failed'> {
@@ -387,6 +428,7 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
         this.log.create({
           dedupeKey: input.dedupeKey,
           notificationType: input.type,
+          domainId: input.domainId ?? null,
           channel: this.sms.channel ?? 'sms',
           patientId: input.patientId ?? null,
           appointmentId: input.appointmentId ?? null,
@@ -451,7 +493,8 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
     if (!intent) return null;
     const digits = String(from || '').replace(/\D/g, '').slice(-10);
     if (digits.length !== 10) return null;
-    const patients = await this.hms.findPatientByPhone(digits).catch(() => null);
+    // STOP is about the phone number: it opts that mobile out at every hospital (setPreferenceByPhone).
+    const patients = await (await this.hmsDirectory.forDomain(null)).findPatientByPhone(digits).catch(() => null);
     await this.setPreferenceByPhone(digits, intent === 'stop' ? { smsOptIn: false } : { smsOptIn: true });
     this.audit.record({
       action: intent === 'stop' ? 'notifications.opt_out' : 'notifications.opt_in',
@@ -498,6 +541,9 @@ export class RemindersService implements OnModuleInit, OnModuleDestroy {
   async list(filter: { status?: string; limit?: number } = {}): Promise<NotificationLogEntity[]> {
     const where: FindOptionsWhere<NotificationLogEntity> = {};
     if (filter.status) where.status = filter.status;
+    // Hospital staff see their own hospital's messages; the super admin sees all.
+    const scope = scopedDomainId();
+    if (scope) where.domainId = scope;
     const rows = await this.log.find({ where, order: { createdAt: 'DESC' }, take: Math.min(Math.max(filter.limit ?? 100, 1), 500) });
     return rows.map((row) => ({ ...row, toNumber: maskPhone(row.toNumber) }));
   }

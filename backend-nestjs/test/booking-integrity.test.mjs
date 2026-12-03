@@ -76,7 +76,7 @@ assert.equal(created[0].phoneNumber, '+918838756536', 'stored as +91XXXXXXXXXX')
 assert.equal(result.mobile_last_digits, '6536', 'assistant can confirm the saved number');
 tools.startSession('web2', { conversationId: 'c2', organizationName: 'City Hospital' });
 assert.equal((await tools.execute('web2', 'verify_patient', { phone_number: '12345', full_name: 'X' })).invalid_phone, true);
-assert.match(tools.instructions(), /read it back digit by digit/);
+assert.match(tools.instructions(), /needs_number_confirmation/);
 console.log('OK IVR registration validates and normalises the mobile number');
 
 /* 4. Already booked → not booked again; booking → SMS with reference, once */

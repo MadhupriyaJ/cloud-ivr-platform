@@ -32,7 +32,7 @@ terminal, never stored in a file):
 
 ```powershell
 npm run db:migrate:upgrade   # 006–012: auth, audit, emergency/DTMF, recording, lab links, reminders
-npm run db:migrate:domains   # 013–014: demo bank tables, per-domain users and banking roles
+npm run db:migrate:domains   # 013–015: demo bank, per-domain users/roles, per-hospital data, connections
 npm run build
 $env:ADMIN_EMAIL="you@hospital.in"; $env:ADMIN_NAME="Your Name"
 $env:ADMIN_PASSWORD = Read-Host -AsSecureString | ConvertFrom-SecureString -AsPlainText

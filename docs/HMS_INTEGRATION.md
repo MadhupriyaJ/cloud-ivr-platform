@@ -12,6 +12,13 @@ through one interface, `HmsAdapter`
 | `database` (default) | `DatabaseHmsAdapter` — wraps the existing `HospitalService` | the platform's own hospital tables; behaviour unchanged |
 | `http` | `HttpHmsAdapter` | a hospital's HMS (directly, or through a small integration service) speaking the REST contract below |
 
+**Each hospital (domain) has its own connection:** set it under
+**Settings → Integrations** (super admin): base URL, authentication, keys
+(stored encrypted), then **Test connection**. The `HMS_*` settings in `.env`
+are the default for hospitals without their own connection; without either,
+a hospital uses the built-in database, limited to its own doctors, patients
+and appointments. See [DOMAINS_AND_RBAC.md](DOMAINS_AND_RBAC.md).
+
 A misconfigured `http` provider logs an error at start-up and falls back to
 the database adapter, so calls keep working. Health:
 `GET /api/integrations/hms/health` (`ivr_config:read`) →

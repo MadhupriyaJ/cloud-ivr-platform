@@ -28,6 +28,7 @@ import {
   transcriptionLanguageHint,
 } from './modules/realtime/language-policy';
 import { DomainToolkitRegistry } from './modules/toolkits/domain-toolkit.registry';
+import { PhoneOtpService } from './modules/verification/phone-otp.service';
 import type { DomainToolkit } from './modules/realtime/domain-toolkit';
 import { AuthService } from './modules/auth/auth.service';
 import type { Permission } from './modules/auth/permissions';
@@ -98,6 +99,7 @@ async function bootstrap() {
   const escalationsService = app.get(EscalationsService);
   // Hospital, banking, ...: the tools of the called domain's industry.
   const toolkits = app.get(DomainToolkitRegistry);
+  const phoneOtp = app.get(PhoneOtpService);
   const escalationDetector = app.get(EscalationDetectorService);
   const auth = app.get(AuthService);
   const httpServer = app.getHttpServer();
@@ -177,6 +179,10 @@ async function bootstrap() {
     const playback = new AssistantPlayback(48);
     const signals = { fallbackStreak: 0, turnCount: 0, fallbackMessage: '' };
     let toolkit: DomainToolkit | null = null;
+    // Test mode (no SMS/WhatsApp provider, not production): show this call's verification code on the page.
+    const stopDevOtp = phoneOtp.onDevCode((event) => {
+      if (conversationId && event.conversationId === conversationId) safeSend(ws, { type: 'dev_otp', mobile: event.mobile, code: event.code });
+    });
 
     // ── CRITICAL: Add error handler on client ws immediately ──
     // Without this, any error on the client WebSocket (e.g., invalid close
@@ -225,13 +231,14 @@ async function bootstrap() {
         toolkit.startSession(clientId, {
           conversationId: started.session.conversationId,
           organizationName: started.organizationName,
+          domainId: started.session.domainId,
         });
       }
       const tools = toolkit
         ? [...toolkit.definitions(), ESCALATE_TO_HUMAN_TOOL]
         : [ESCALATE_TO_HUMAN_TOOL];
       const directory = toolkit
-        ? await toolkit.directoryContext(started.organizationName)
+        ? await toolkit.directoryContext(clientId)
         : { instructions: '', vocabulary: '' };
       const baseInstructions = [
         started.instructions,
@@ -474,6 +481,7 @@ async function bootstrap() {
 
     ws.on('close', async () => {
       safeClose(realtimeWs);
+      stopDevOtp();
       toolkit?.endSession(clientId);
       await realtimeService.unregisterClient(clientId);
       // A caller who leaves before any agent took the request is not waiting

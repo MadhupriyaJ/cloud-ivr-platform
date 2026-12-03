@@ -156,8 +156,6 @@ export interface CbsAdapter {
   health(): Promise<CbsHealth>;
 }
 
-export const CBS_ADAPTER = Symbol('CBS_ADAPTER');
-
 export type CbsErrorKind = 'unavailable' | 'auth' | 'not_found' | 'conflict' | 'invalid_request' | 'bad_response';
 
 /** Error from a CBS call, already mapped to what the assistant can say. */

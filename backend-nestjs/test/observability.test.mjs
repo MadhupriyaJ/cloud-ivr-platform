@@ -131,7 +131,8 @@ twilio.emit('message', Buffer.from(JSON.stringify({ event: 'start', start: { str
 const until = async (fn) => { for (let i = 0; i < 150 && !fn(); i += 1) await new Promise((r2) => setTimeout(r2, 20)); return fn(); };
 assert.ok(await until(() => sockets.length === 1));
 assert.equal(callTelemetry.gaugeValue('calls.active'), 1, 'active calls counted');
-assert.ok(callTelemetry.snapshot().metrics['ai.connect_ms'], 'AI connect latency recorded');
+// The server sees the socket a moment before the bridge's 'open' fires and records the time.
+assert.ok(await until(() => callTelemetry.snapshot().metrics['ai.connect_ms']), 'AI connect latency recorded');
 sockets[0].send(JSON.stringify({ type: 'input_audio_buffer.speech_stopped' }));
 await new Promise((r2) => setTimeout(r2, 30));
 sockets[0].send(JSON.stringify({ type: 'response.output_audio.delta', item_id: 'item1', delta: Buffer.alloc(160).toString('base64') }));

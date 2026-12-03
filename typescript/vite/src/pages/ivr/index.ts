@@ -6,6 +6,7 @@ export * from './IvrEntryPage';
 export * from './AdminPages';
 export * from './HospitalWorkspacePage';
 export * from './BankingWorkspacePage';
+export * from './IntegrationsPage';
 export * from './N8nDomainBuilderPage';
 export * from './IvrFlowsPage';
 export * from './IvrFlowDetailPage';

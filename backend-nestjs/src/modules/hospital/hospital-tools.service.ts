@@ -3,11 +3,15 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import type { RealtimeTool } from '../realtime/azure-realtime';
 import { DomainToolkit, normalizeIndustry, ToolCallContext, ToolkitDomain, ToolResult } from '../realtime/domain-toolkit';
+import { confirmSpokenNumber, PhoneConfirmationState } from '../realtime/phone-confirmation';
+import { OtpSessionState, PhoneOtpService } from '../verification/phone-otp.service';
 import { SmsService } from '../notifications/sms.service';
 import { PatientEntity } from './patient.entity';
 import { HospitalService, toDateOnly, toTimeText, upcomingIstDates } from './hospital.service';
 import { AuditService } from '../audit/audit.service';
-import { HMS_ADAPTER, HmsAdapter, HmsError, HmsPatient } from './hms/hms.types';
+import { HmsAdapter, HmsError, HmsPatient } from './hms/hms.types';
+import { HmsAdapters } from './hms/hms-adapters';
+import { AdapterDirectory, asDirectory } from '../integrations/per-domain-adapters';
 import { isNamedPatient, pickPatientByName } from './patient-names';
 import { DatabaseHmsAdapter } from './hms/database-hms.adapter';
 import { idempotencyKey } from './hms/http-hms.adapter';
@@ -38,7 +42,7 @@ type SessionPatient = {
   dateOfBirth?: string | Date | null;
 };
 
-type ToolSession = ToolCallContext & {
+type ToolSession = ToolCallContext & PhoneConfirmationState & OtpSessionState & {
   /** Verified (mobile + name or date of birth): may hear and change existing bookings, reports, bills. */
   patient?: SessionPatient;
   /**
@@ -54,6 +58,8 @@ type ToolSession = ToolCallContext & {
   pendingChange?: { key: string; turn: number };
   /** Appointment ids already texted in this call, so a repeat does not resend. */
   smsSentFor: Set<string>;
+  /** The HMS of this call's hospital (resolved on first use). */
+  hms?: HmsAdapter;
 };
 
 
@@ -119,6 +125,8 @@ const TOOLS: RealtimeTool[] = [
         phone_number: { type: 'string', description: 'Registered mobile number. Omit on a phone call to use the caller ID.' },
         full_name: { type: 'string', description: 'Patient full name in English letters. Only needed for existing appointments, reports, bills.' },
         date_of_birth: { type: 'string', description: 'YYYY-MM-DD, if the caller gives it. Only needed for existing appointments, reports, bills.' },
+        otp_code: { type: 'string', description: 'The 6-digit verification code the caller read out, digits only. Only after a code was sent.' },
+        resend_otp: { type: 'boolean', description: 'True to send a new code when the caller did not receive it.' },
       },
     },
   },
@@ -138,6 +146,8 @@ const TOOLS: RealtimeTool[] = [
           description: '10-digit mobile number, digits only, exactly as the caller confirmed it. Omit on a phone call to use the caller ID.',
         },
         date_of_birth: { type: 'string', description: 'YYYY-MM-DD, optional.' },
+        otp_code: { type: 'string', description: 'The 6-digit verification code the caller read out, digits only. Only after a code was sent.' },
+        resend_otp: { type: 'boolean', description: 'True to send a new code when the caller did not receive it.' },
       },
       required: ['full_name'],
     },
@@ -248,17 +258,25 @@ export class HospitalToolsService implements DomainToolkit {
     @InjectRepository(PatientEntity)
     private readonly patients: Repository<PatientEntity>,
     @Optional() private readonly audit?: AuditService,
-    @Optional() @Inject(HMS_ADAPTER) hmsAdapter?: HmsAdapter,
+    @Optional() @Inject(HmsAdapters) hms?: HmsAdapter | AdapterDirectory<HmsAdapter>,
     @Optional() private readonly labAccess?: LabReportAccessService,
     @Optional() private readonly telemetry?: TelemetryService,
     @Optional() private readonly notifier?: RemindersService,
+    @Optional() private readonly otp?: PhoneOtpService,
   ) {
     // Every patient / doctor / appointment fact goes through the HMS adapter
-    // (HMS_PROVIDER); the built-in database is the default provider.
-    this.hms = hmsAdapter ?? new DatabaseHmsAdapter(hospital, patients);
+    // of the hospital being called (its own HMS, or its rows in this
+    // platform's database); see HmsAdapters.
+    this.directory = asDirectory(hms ?? new DatabaseHmsAdapter(hospital, patients));
   }
 
-  private readonly hms: HmsAdapter;
+  private readonly directory: AdapterDirectory<HmsAdapter>;
+
+  /** The HMS of the session's hospital, resolved once per call. */
+  private async hmsOf(session: ToolSession): Promise<HmsAdapter> {
+    session.hms ??= await this.directory.forDomain(session.domainId);
+    return session.hms;
+  }
 
   /** Hospital tools apply to healthcare domains only. */
   appliesTo(domain: ToolkitDomain): boolean {
@@ -297,7 +315,8 @@ export class HospitalToolsService implements DomainToolkit {
       'If book_appointment returns need_patient_name, ask whose appointment it is (full name) and call it again with patient_name.',
       'Never call book_appointment, cancel_appointment or reschedule_appointment in the same turn as verify_patient or register_patient: after verification, read back the details, stop, and wait for the caller to say yes in their next turn.',
       'To hear, cancel or reschedule existing appointments, or for lab reports and bills, the caller must be fully verified: ask for the full name or date of birth and call verify_patient with it (verified true). If no date of birth is on file, ask for the full name.',
-      'When the caller says a mobile number, read it back digit by digit and wait for a yes before using it. If a tool says the number is invalid, ask for it again digit by digit.',
+      'Every mobile number must be proven before anything is booked, cancelled, changed or read out: after the caller confirms the number, the tool sends a 6-digit code to it (needs_otp, otp_sent). Ask the caller to read the code, then call the same tool again with the same number and otp_code. Never say or guess the code yourself. If otp_wrong, ask again; if they did not get it, call with resend_otp true. If otp_unavailable or otp_rate_limited, apologise and offer a staff member. Callers say only the 10-digit number: never ask for +91 or a country code. If the caller says something that is not a mobile number (for example 1234), the tool says it is invalid: tell them it is not a phone number and ask for their correct 10-digit mobile number.',
+      'When the caller says a mobile number, call the tool with it right away; do not read it back yourself first. The tool returns needs_number_confirmation with read_back.mobile: read those digits back, wait for a yes, then call the same tool again with the same number. If a tool says the number is invalid, ask for it again digit by digit.',
       'An appointment is booked only when book_appointment returns booked true; if it returns already_booked, tell the caller they are already booked and do not book again.',
       'After booking, say who it is for, the doctor, date and time, then the 6-character reference spelled out one character at a time.',
       'A follow-up visit with the same doctor on a different date is normal: book it. Only the same doctor on the same date, or two appointments at the same date and time, is a duplicate.',
@@ -328,9 +347,12 @@ export class HospitalToolsService implements DomainToolkit {
    * - `vocabulary`: the same names for the speech-to-text model, so they are
    *   spelled the way the directory has them.
    */
-  async directoryContext(organizationName: string): Promise<{ instructions: string; vocabulary: string }> {
+  async directoryContext(key: string): Promise<{ instructions: string; vocabulary: string }> {
+    const session = this.sessions.get(key);
+    const organizationName = session?.organizationName ?? '';
     try {
-      const doctors = await this.hms.listDoctors();
+      if (!session) throw new Error('No active call session.');
+      const doctors = await (await this.hmsOf(session)).listDoctors();
       const byDepartment = new Map<string, string[]>();
       for (const doctor of doctors) {
         const department = String(doctor.departmentName);
@@ -450,9 +472,9 @@ export class HospitalToolsService implements DomainToolkit {
   private async run(session: ToolSession, name: string, args: Record<string, any>): Promise<ToolResult> {
     switch (name) {
       case 'find_doctors':
-        return await this.findDoctors(args);
+        return await this.findDoctors(await this.hmsOf(session), args);
       case 'get_available_slots':
-        return await this.availableSlots(String(args.doctor_id || ''), args.date);
+        return await this.availableSlots(await this.hmsOf(session), String(args.doctor_id || ''), args.date);
       case 'verify_patient':
         return await this.verifyPatient(session, args);
       case 'register_patient':
@@ -475,14 +497,14 @@ export class HospitalToolsService implements DomainToolkit {
         const blocked = this.requirePatient(session);
         if (blocked) return blocked;
         if (!this.labAccess?.available) return { ok: false, error: 'Secure report links are not available on this line.' };
-        const patient = await this.hms.getPatient(session.patient!.patientId).catch(() => null);
+        const patient = await (await this.hmsOf(session)).getPatient(session.patient!.patientId).catch(() => null);
         return this.labAccess.requestOtp(patient ?? { ...session.patient!, dateOfBirth: null }, session.conversationId);
       }
       case 'verify_report_otp': {
         const blocked = this.requirePatient(session);
         if (blocked) return blocked;
         if (!this.labAccess?.available) return { ok: false, error: 'Secure report links are not available on this line.' };
-        return this.labAccess.verifyOtpAndSendLink({ ...session.patient!, dateOfBirth: null }, String(args.code || ''), session.conversationId);
+        return this.labAccess.verifyOtpAndSendLink({ ...session.patient!, dateOfBirth: null }, String(args.code || ''), session.conversationId, undefined, session.domainId);
       }
       default:
         return { ok: false, error: `Unknown tool ${name}.` };
@@ -491,8 +513,8 @@ export class HospitalToolsService implements DomainToolkit {
 
   /* ───────────────────────────── directory ───────────────────────────── */
 
-  private async findDoctors(args: Record<string, any>): Promise<ToolResult> {
-    const doctors = await this.hms.listDoctors();
+  private async findDoctors(hms: HmsAdapter, args: Record<string, any>): Promise<ToolResult> {
+    const doctors = await hms.listDoctors();
     const departments = [...new Set(doctors.map((doctor) => String(doctor.departmentName)))].sort();
     const department = String(args.department || '').trim();
     const doctorName = String(args.doctor_name || '').trim();
@@ -523,12 +545,12 @@ export class HospitalToolsService implements DomainToolkit {
     };
   }
 
-  private async availableSlots(doctorRef: string, date?: string): Promise<ToolResult> {
+  private async availableSlots(hms: HmsAdapter, doctorRef: string, date?: string): Promise<ToolResult> {
     if (!doctorRef) return { ok: false, error: 'doctor_id is required.' };
     // The model sometimes passes a made-up id or the doctor's name instead of
     // the id from find_doctors; resolve it rather than hitting the database
     // with an invalid GUID.
-    const doctors = await this.hms.listDoctors();
+    const doctors = await hms.listDoctors();
     const doctor =
       doctors.find((item) => String(item.doctorId).toLowerCase() === doctorRef.toLowerCase()) ??
       (/^[0-9a-f-]{36}$/i.test(doctorRef)
@@ -536,7 +558,7 @@ export class HospitalToolsService implements DomainToolkit {
         : doctors.find((item) => namesMatch(doctorRef, String(item.doctorName))));
     if (!doctor) return { ok: false, error: 'Unknown doctor. Call find_doctors and use its doctor_id.' };
     const doctorId = String(doctor.doctorId);
-    const all = await this.hms.getDoctorSlots(doctorId);
+    const all = await hms.getDoctorSlots(doctorId);
     const today = upcomingIstDates(1)[0];
     const nowTime = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(11, 16);
 
@@ -567,10 +589,6 @@ export class HospitalToolsService implements DomainToolkit {
 
   /* ───────────────────────────── identity ───────────────────────────── */
 
-  private findPatientByPhone(phone: string) {
-    return this.hms.findPatientByPhone(phone);
-  }
-
   private async verifyPatient(session: ToolSession, args: Record<string, any>): Promise<ToolResult> {
     if (session.failedVerifications >= MAX_VERIFY_ATTEMPTS) {
       return {
@@ -587,10 +605,16 @@ export class HospitalToolsService implements DomainToolkit {
     if (!phone) return { ok: false, verified: false, error: 'Ask the caller for their registered mobile number.' };
     const checked = normalizeMobile(phone);
     if (!checked.ok) {
-      return { ok: false, verified: false, invalid_phone: true, error: `${checked.reason} Ask for the 10-digit mobile number again, digit by digit, and read it back.` };
+      return { ok: false, verified: false, invalid_phone: true, error: `${checked.reason} That is not a valid mobile number. Tell the caller so and ask for their correct 10-digit mobile number (Indian mobiles start with 6, 7, 8 or 9; no +91 needed), digit by digit.` };
     }
+    // A number the caller said is read back and confirmed before it is used.
+    const unconfirmed = confirmSpokenNumber(session, checked.e164, Boolean(String(args.phone_number || '').trim()));
+    if (unconfirmed) return unconfirmed;
+    // Then a one-time code proves the caller has that phone.
+    const unproven = await this.otp?.require(session, checked.e164, { code: args.otp_code, resend: Boolean(args.resend_otp) });
+    if (unproven) return unproven;
 
-    const household = (await this.householdFor(checked.e164)).map(toSessionPatient);
+    const household = (await this.householdFor(await this.hmsOf(session), checked.e164)).map(toSessionPatient);
     if (!household.length) {
       return { ok: true, verified: false, registered: false, message: 'This number is not registered. Offer to register.' };
     }
@@ -650,7 +674,7 @@ export class HospitalToolsService implements DomainToolkit {
     }
 
     session.patient = patient;
-    const upcoming = await this.hms.listUpcomingAppointmentsForPatient(patient.patientId).catch(() => []);
+    const upcoming = await (await this.hmsOf(session)).listUpcomingAppointmentsForPatient(patient.patientId).catch(() => []);
     return {
       ok: true,
       verified: true,
@@ -661,9 +685,9 @@ export class HospitalToolsService implements DomainToolkit {
   }
 
   /** Everyone registered on this mobile (the adapter may only know one). */
-  private async householdFor(e164: string): Promise<HmsPatient[]> {
-    if (this.hms.findPatientsByPhone) return this.hms.findPatientsByPhone(e164);
-    const one = await this.hms.findPatientByPhone(e164);
+  private async householdFor(hms: HmsAdapter, e164: string): Promise<HmsPatient[]> {
+    if (hms.findPatientsByPhone) return hms.findPatientsByPhone(e164);
+    const one = await hms.findPatientByPhone(e164);
     return one ? [one] : [];
   }
 
@@ -673,12 +697,17 @@ export class HospitalToolsService implements DomainToolkit {
     if (fullName.length < 2) return { ok: false, error: 'Ask for the full name.' };
     const checked = normalizeMobile(phone);
     if (!checked.ok) {
-      return { ok: false, invalid_phone: true, error: `${checked.reason} Ask for the 10-digit mobile number again, digit by digit, and read it back.` };
+      return { ok: false, invalid_phone: true, error: `${checked.reason} That is not a valid mobile number. Tell the caller so and ask for their correct 10-digit mobile number (Indian mobiles start with 6, 7, 8 or 9; no +91 needed), digit by digit.` };
     }
+    const unconfirmed = confirmSpokenNumber(session, checked.e164, Boolean(String(args.phone_number || '').trim()));
+    if (unconfirmed) return unconfirmed;
+    // Then a one-time code proves the caller has that phone.
+    const unproven = await this.otp?.require(session, checked.e164, { code: args.otp_code, resend: Boolean(args.resend_otp) });
+    if (unproven) return unproven;
 
     // A family can share one mobile: a new name on a registered number is a new
     // patient. The same name again is the existing patient, not a duplicate.
-    const household = (await this.householdFor(checked.e164)).map(toSessionPatient);
+    const household = (await this.householdFor(await this.hmsOf(session), checked.e164)).map(toSessionPatient);
     session.household = household.length ? household : session.household;
     const pick = pickPatientByName(household, fullName);
     if (pick.match || pick.ambiguous) {
@@ -690,7 +719,7 @@ export class HospitalToolsService implements DomainToolkit {
       };
     }
 
-    const patient = await this.hms.createPatient({
+    const patient = await (await this.hmsOf(session)).createPatient({
       fullName,
       phoneNumber: checked.e164,
       dateOfBirth: /^\d{4}-\d{2}-\d{2}$/.test(String(args.date_of_birth || '')) ? args.date_of_birth : undefined,
@@ -768,7 +797,7 @@ export class HospitalToolsService implements DomainToolkit {
     // On a shared family number the SMS says whose booking it is.
     const forWhom = (session.household?.length ?? 0) > 1 ? ` for ${patient.fullName}` : '';
 
-    const doctor = (await this.hms.listDoctors()).find(
+    const doctor = (await (await this.hmsOf(session)).listDoctors()).find(
       (item) => String(item.doctorId).toLowerCase() === String(args.doctor_id || '').toLowerCase(),
     );
     if (!doctor) return { ok: false, error: 'Unknown doctor_id; call find_doctors again.' };
@@ -783,7 +812,7 @@ export class HospitalToolsService implements DomainToolkit {
     // this exact date and time): say so, and text the existing booking instead
     // of creating a duplicate. The same doctor on another date is a normal
     // follow-up visit and is booked.
-    const existing = await this.hms.findConflictingAppointment(patient.patientId, doctor.doctorId, date, time);
+    const existing = await (await this.hmsOf(session)).findConflictingAppointment(patient.patientId, doctor.doctorId, date, time);
     if (existing) {
       const details = describeAppointment(existing);
       const sms = await this.textOnce(
@@ -834,7 +863,7 @@ export class HospitalToolsService implements DomainToolkit {
     });
     if (gate) return gate;
 
-    const appointment = await this.hms.createAppointment({
+    const appointment = await (await this.hmsOf(session)).createAppointment({
       patientId: patient.patientId,
       doctorId: doctor.doctorId,
       departmentId: doctor.departmentId,
@@ -901,6 +930,7 @@ export class HospitalToolsService implements DomainToolkit {
         vars: message.vars,
         patientId: recipient.patientId,
         appointmentId,
+        domainId: session.domainId,
       });
       if (status === 'sent' || status === 'already_sent') session.smsSentFor.add(key);
       return status;
@@ -916,7 +946,7 @@ export class HospitalToolsService implements DomainToolkit {
   private async myAppointments(session: ToolSession): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const rows = await this.hms.listUpcomingAppointmentsForPatient(session.patient!.patientId);
+    const rows = await (await this.hmsOf(session)).listUpcomingAppointmentsForPatient(session.patient!.patientId);
     return {
       ok: true,
       appointments: rows.slice(0, 5).map((row) => ({ ...describeAppointment(row), status: row.appointmentStatus })),
@@ -926,9 +956,9 @@ export class HospitalToolsService implements DomainToolkit {
   private async textAppointment(session: ToolSession, reference: string): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const appointment = await this.hms.findPatientAppointmentByReference(session.patient!.patientId, reference);
+    const appointment = await (await this.hmsOf(session)).findPatientAppointmentByReference(session.patient!.patientId, reference);
     if (!appointment) return { ok: false, error: 'No appointment with that reference for this patient.' };
-    const details = describeAppointment(await this.hms.getAppointment(appointment.appointmentId));
+    const details = describeAppointment(await (await this.hmsOf(session)).getAppointment(appointment.appointmentId));
     const sms = await this.textOnce(
       session,
       session.patient!,
@@ -943,19 +973,19 @@ export class HospitalToolsService implements DomainToolkit {
   private async cancel(session: ToolSession, reference: string): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const appointment = await this.hms.findPatientAppointmentByReference(session.patient!.patientId, reference);
+    const appointment = await (await this.hmsOf(session)).findPatientAppointmentByReference(session.patient!.patientId, reference);
     if (!appointment) return { ok: false, error: 'No appointment with that reference for this patient.' };
     const current = describeAppointment(appointment);
     const gate = this.confirmationGate(session, `cancel|${appointment.appointmentId}`.toLowerCase(), { action: 'cancel', ...current });
     if (gate) return gate;
-    await this.hms.cancelAppointment(appointment.appointmentId);
+    await (await this.hmsOf(session)).cancelAppointment(appointment.appointmentId);
     return { ok: true, cancelled: true, reference: referenceOf(appointment.appointmentCode) };
   }
 
   private async reschedule(session: ToolSession, args: Record<string, any>): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const appointment = await this.hms.findPatientAppointmentByReference(
+    const appointment = await (await this.hmsOf(session)).findPatientAppointmentByReference(
       session.patient!.patientId,
       String(args.reference || ''),
     );
@@ -963,7 +993,7 @@ export class HospitalToolsService implements DomainToolkit {
     const date = String(args.date || '');
     const time = String(args.time || '').slice(0, 5);
     if (appointment.doctorId) {
-      const clash = await this.hms.findConflictingAppointment(
+      const clash = await (await this.hmsOf(session)).findConflictingAppointment(
         session.patient!.patientId,
         appointment.doctorId,
         date,
@@ -989,7 +1019,7 @@ export class HospitalToolsService implements DomainToolkit {
       new_time: time,
     });
     if (gate) return gate;
-    const updated = await this.hms.rescheduleAppointment(appointment.appointmentId, {
+    const updated = await (await this.hmsOf(session)).rescheduleAppointment(appointment.appointmentId, {
       appointmentDate: date,
       appointmentTime: time,
     });
@@ -1007,7 +1037,7 @@ export class HospitalToolsService implements DomainToolkit {
   private async labReports(session: ToolSession): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const reports = await this.hms.getLabReports(session.patient!.patientCode);
+    const reports = await (await this.hmsOf(session)).getLabReports(session.patient!.patientCode);
     // Results are never given to the voice model: only test, status and date.
     const ready = reports.some((report) => isReady(report.reportStatus));
     return {
@@ -1029,7 +1059,7 @@ export class HospitalToolsService implements DomainToolkit {
   private async bills(session: ToolSession): Promise<ToolResult> {
     const blocked = this.requirePatient(session);
     if (blocked) return blocked;
-    const bills = await this.hms.getBilling(session.patient!.patientCode);
+    const bills = await (await this.hmsOf(session)).getBilling(session.patient!.patientCode);
     return {
       ok: true,
       bills: bills.slice(0, 5).map((bill) => ({

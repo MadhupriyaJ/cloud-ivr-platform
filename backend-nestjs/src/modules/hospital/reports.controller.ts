@@ -1,7 +1,8 @@
-import { Body, Controller, Get, Header, Inject, Param, Post, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, Post, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { LabReportAccessService, ViewResult } from './lab-report-access.service';
-import { HMS_ADAPTER, HmsAdapter } from './hms/hms.types';
+import { HmsAdapters } from './hms/hms-adapters';
+import { scopedDomainId } from '../auth/domain-scope';
 import { Public, RequirePermissions } from '../auth/auth.decorators';
 import { RateLimiterService } from '../../common/rate-limiter';
 import { clientIp } from '../../common/request-context';
@@ -50,12 +51,13 @@ export class ReportsController {
 @Controller('integrations/hms')
 @RequirePermissions('ivr_config:read')
 export class HmsHealthController {
-  constructor(@Inject(HMS_ADAPTER) private readonly hms: HmsAdapter) {}
+  constructor(private readonly hms: HmsAdapters) {}
 
+  /** Health of the user's own hospital's HMS (super admin: `?domainId=`, else the default). */
   @Get('health')
   @Header('Cache-Control', 'no-store')
-  async health() {
-    return this.hms.health();
+  async health(@Query('domainId') domainId?: string) {
+    return (await this.hms.forDomain(scopedDomainId() ?? domainId ?? null)).health();
   }
 }
 

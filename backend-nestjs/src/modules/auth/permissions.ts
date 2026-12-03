@@ -74,6 +74,8 @@ export const PERMISSIONS = [
   'ivr_config:delete',
   // Create, generate and delete domains (platform)
   'domains:manage',
+  // Each domain's connection to the client's own system: HMS, core banking (platform)
+  'integrations:manage',
   // Browser IVR test console (opens real Azure sessions)
   'ivr_test:use',
   // Legacy flow engine and its API endpoints
@@ -127,6 +129,7 @@ const ALL = [...PERMISSIONS] as Permission[];
 /** Only the super admin, whatever a role lists: they change the platform, not one domain. */
 export const PLATFORM_PERMISSIONS: readonly Permission[] = [
   'domains:manage',
+  'integrations:manage',
   'flows:read',
   'flows:write',
   'flows:delete',

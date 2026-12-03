@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { Brackets, DataSource, EntityManager, Repository, SelectQueryBuilder } from 'typeorm';
 import { normalizeMobile, phoneLast10, sameDoctorName } from '../../common/phone';
 import { randomUUID } from 'crypto';
 import { DepartmentEntity } from './department.entity';
@@ -96,14 +96,21 @@ export class HospitalService {
     };
   }
 
-  async listDepartments(): Promise<DepartmentEntity[]> {
+  /*
+   * Domains: every hospital is a domain with its own doctors (Doctors.DomainId)
+   * and patients (Patients.DomainId); appointments belong to the doctor's
+   * hospital. Methods take an optional `domainId`: given, only that hospital's
+   * rows are read or written; left out (super admin views), all hospitals.
+   */
+
+  async listDepartments(domainId?: string | null): Promise<DepartmentEntity[]> {
     return this.departmentRepository.find({
-      where: { isActive: true },
+      where: domainId ? { isActive: true, domainId } : { isActive: true },
       order: { departmentName: 'ASC' },
     });
   }
 
-  async listDoctors(departmentId?: string): Promise<any[]> {
+  async listDoctors(departmentId?: string, domainId?: string | null): Promise<any[]> {
     const query = this.doctorRepository
       .createQueryBuilder('doctor')
       .leftJoin(DepartmentEntity, 'department', 'department.DepartmentId = doctor.DepartmentId')
@@ -122,11 +129,14 @@ export class HospitalService {
     if (departmentId) {
       query.andWhere('doctor.DepartmentId = :departmentId', { departmentId });
     }
+    if (domainId) {
+      query.andWhere('doctor.DomainId = :domainId', { domainId });
+    }
 
     return query.orderBy('doctor.DoctorName', 'ASC').getRawMany();
   }
 
-  async listAvailableDoctors(departmentId?: string, date?: string): Promise<any[]> {
+  async listAvailableDoctors(departmentId?: string, date?: string, domainId?: string | null): Promise<any[]> {
     await this.ensureSchedulesForActiveDoctors(departmentId);
 
     const query = this.doctorRepository
@@ -157,6 +167,9 @@ export class HospitalService {
     if (date) {
       query.andWhere('schedule.ScheduleDate = :date', { date });
     }
+    if (domainId) {
+      query.andWhere('doctor.DomainId = :domainId', { domainId });
+    }
 
     return query
       .orderBy('department.DepartmentName', 'ASC')
@@ -176,7 +189,7 @@ export class HospitalService {
     });
   }
 
-  async createPatient(payload: CreatePatientDto): Promise<PatientEntity> {
+  async createPatient(payload: CreatePatientDto, domainId?: string | null): Promise<PatientEntity> {
     const sanitizedName = this.cleanPatientName(payload.fullName);
     // Every number is stored as +91XXXXXXXXXX: "9876543210", "+91 98765 43210"
     // and "09876543210" are the same mobile. A family may share one mobile, so
@@ -185,7 +198,7 @@ export class HospitalService {
     const phone = normalizeMobile(payload.phoneNumber);
     if (!phone.ok) throw new BadRequestException(`Invalid mobile number: ${phone.reason}`);
     payload = { ...payload, phoneNumber: phone.e164 };
-    const existing = await this.findHouseholdMember(phone.last10, sanitizedName);
+    const existing = await this.findHouseholdMember(phone.last10, sanitizedName, domainId);
 
     if (existing) {
       const nextPayload: Partial<CreatePatientDto> = {
@@ -206,26 +219,26 @@ export class HospitalService {
       ...payload,
       fullName: sanitizedName || payload.fullName,
       patientCode: this.buildCode('PAT'),
+      domainId: domainId ?? null,
     });
 
     return this.patientRepository.save(entity);
   }
 
-  async lookupPatient(patientCode?: string, phoneNumber?: string): Promise<PatientEntity | null> {
+  async lookupPatient(patientCode?: string, phoneNumber?: string, domainId?: string | null): Promise<PatientEntity | null> {
     if (!patientCode && !phoneNumber) {
       return null;
     }
 
-    const query = this.patientRepository.createQueryBuilder('patient');
-
-    if (patientCode) {
-      query.orWhere('patient.PatientCode = :patientCode', { patientCode });
-    }
-
-    if (phoneNumber) {
-      const last10 = phoneLast10(phoneNumber);
-      if (last10.length === 10) query.orWhere('patient.PhoneNumber LIKE :phoneSuffix', { phoneSuffix: `%${last10}` });
-    }
+    const last10 = phoneNumber ? phoneLast10(phoneNumber) : '';
+    const query = this.patientRepository.createQueryBuilder('patient').where(
+      new Brackets((match) => {
+        if (patientCode) match.orWhere('patient.PatientCode = :patientCode', { patientCode });
+        if (last10.length === 10) match.orWhere('patient.PhoneNumber LIKE :phoneSuffix', { phoneSuffix: `%${last10}` });
+        if (!patientCode && last10.length !== 10) match.where('1 = 0');
+      }),
+    );
+    inDomain(query, domainId);
 
     return query.orderBy('patient.CreatedAt', 'DESC').getOne();
   }
@@ -234,8 +247,8 @@ export class HospitalService {
    * Active doctors that look like the same person listed twice ("Dr. Paul
    * Vincent" and "Dr. D. Paul Vincent"), with their upcoming appointments.
    */
-  async findDuplicateDoctors(): Promise<Array<{ match: 'same' | 'compatible'; doctors: Array<{ doctorId: string; doctorName: string; departmentName: string; upcomingAppointments: number }> }>> {
-    const doctors = await this.listDoctors();
+  async findDuplicateDoctors(domainId?: string | null): Promise<Array<{ match: 'same' | 'compatible'; doctors: Array<{ doctorId: string; doctorName: string; departmentName: string; upcomingAppointments: number }> }>> {
+    const doctors = await this.listDoctors(undefined, domainId);
     const counts: any[] = await this.appointmentRepository.query(
       "SELECT DoctorId, COUNT(*) AS n FROM Appointments WHERE AppointmentStatus IN ('booked', 'rescheduled') AND AppointmentDate >= CAST(GETDATE() AS date) GROUP BY DoctorId",
     );
@@ -279,13 +292,10 @@ export class HospitalService {
   }
 
   /** Newest patient whose number ends in these 10 digits (older rows use mixed formats). */
-  async findPatientByLast10(last10: string): Promise<PatientEntity | null> {
+  async findPatientByLast10(last10: string, domainId?: string | null): Promise<PatientEntity | null> {
     if (!/^\d{10}$/.test(last10)) return null;
-    return this.patientRepository
-      .createQueryBuilder('patient')
-      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
-      .orderBy('patient.CreatedAt', 'DESC')
-      .getOne();
+    const query = this.patientRepository.createQueryBuilder('patient').where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` });
+    return inDomain(query, domainId).orderBy('patient.CreatedAt', 'DESC').getOne();
   }
 
   /**
@@ -293,13 +303,10 @@ export class HospitalService {
    * (older callers), or when the only record has a placeholder name, the
    * newest record on the mobile is returned as before.
    */
-  async findHouseholdMember(last10: string, name?: string | null): Promise<PatientEntity | null> {
+  async findHouseholdMember(last10: string, name?: string | null, domainId?: string | null): Promise<PatientEntity | null> {
     if (!/^\d{10}$/.test(last10)) return null;
-    const household = await this.patientRepository
-      .createQueryBuilder('patient')
-      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
-      .orderBy('patient.CreatedAt', 'DESC')
-      .getMany();
+    const query = this.patientRepository.createQueryBuilder('patient').where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` });
+    const household = await inDomain(query, domainId).orderBy('patient.CreatedAt', 'DESC').getMany();
     if (!household.length) return null;
     if (!nameWords(name).length) return household[0];
     const named = household.find((patient) => samePersonName(patient.fullName, name));
@@ -317,30 +324,34 @@ export class HospitalService {
     const patient = await this.patientRepository.findOne({ where: { patientId } });
     const last10 = phoneLast10(patient?.phoneNumber);
     if (!patient || last10.length !== 10) return [patientId];
-    const rows = await this.patientRepository
+    // Only within the patient's own hospital: the same mobile elsewhere is another hospital's patient.
+    const query = this.patientRepository
       .createQueryBuilder('patient')
       .select('patient.PatientId', 'patientId')
       .addSelect('patient.FullName', 'fullName')
-      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
-      .getRawMany();
+      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` });
+    if (patient.domainId) query.andWhere('patient.DomainId = :domainId', { domainId: patient.domainId });
+    else query.andWhere('patient.DomainId IS NULL');
+    const rows = await query.getRawMany();
     const same = rows.filter((row: any) => samePersonName(row.fullName, patient.fullName));
     const ids = new Set([patientId, ...same.map((row: any) => String(row.patientId))].map((id) => id.toLowerCase()));
     return [...ids];
   }
 
-  async createAppointment(payload: CreateAppointmentDto): Promise<any> {
+  /** `domainId`: the hospital booking it; its patient and doctor must belong to it. */
+  async createAppointment(payload: CreateAppointmentDto, domainId?: string | null): Promise<any> {
     const appointmentTime = this.normalizeTime(payload.appointmentTime);
     let patient = payload.patientId
-      ? await this.patientRepository.findOne({ where: { patientId: payload.patientId } })
+      ? await this.patientRepository.findOne({ where: domainId ? { patientId: payload.patientId, domainId } : { patientId: payload.patientId } })
       : null;
 
     if (!patient && payload.patientCode) {
-      patient = await this.lookupPatient(payload.patientCode, undefined);
+      patient = await this.lookupPatient(payload.patientCode, undefined, domainId);
     }
     if (!patient && payload.phoneNumber) {
       // Phone + name: the family member with that name on this mobile (a new
       // name on the mobile becomes a new patient below, not a rename).
-      patient = await this.findHouseholdMember(phoneLast10(payload.phoneNumber), this.cleanPatientName(payload.patientName));
+      patient = await this.findHouseholdMember(phoneLast10(payload.phoneNumber), this.cleanPatientName(payload.patientName), domainId);
     }
 
     if (!patient) {
@@ -350,10 +361,13 @@ export class HospitalService {
         );
       }
 
-      patient = await this.createPatient({
-        fullName: payload.patientName,
-        phoneNumber: payload.phoneNumber,
-      });
+      patient = await this.createPatient(
+        {
+          fullName: payload.patientName,
+          phoneNumber: payload.phoneNumber,
+        },
+        domainId,
+      );
     } else if (payload.patientName) {
       // Only tidy up the name of the same person (or a placeholder like "hello");
       // never turn one family member into another.
@@ -369,7 +383,7 @@ export class HospitalService {
     // requests in the same second both passed the duplicate check and both
     // booked. sp_getapplock serialises across connections and instances.
     const lockKey = `booking:${phoneLast10(patient.phoneNumber) || patient.patientId}`;
-    const book = (manager?: EntityManager) => this.bookLocked(patient!, payload, appointmentTime, manager);
+    const book = (manager?: EntityManager) => this.bookLocked(patient!, payload, appointmentTime, manager, domainId);
     if (!this.dataSource) return book();
     return this.dataSource.transaction(async (manager) => {
       const [lock] = await manager.query(
@@ -386,6 +400,7 @@ export class HospitalService {
     payload: CreateAppointmentDto,
     appointmentTime: string,
     manager?: EntityManager,
+    domainId?: string | null,
   ): Promise<any> {
     const appointments = manager ? manager.getRepository(AppointmentEntity) : this.appointmentRepository;
     // Follow-up visits with the same doctor on another date are fine. Refused:
@@ -399,7 +414,8 @@ export class HospitalService {
     if (conflict) throw new ConflictException(conflictMessage(conflict));
 
     const doctor = await this.doctorRepository.findOne({ where: { doctorId: payload.doctorId } });
-    if (!doctor) {
+    // Another hospital's doctor does not exist for this hospital.
+    if (!doctor || (domainId && !sameId(doctor.domainId, domainId))) {
       throw new NotFoundException(`Doctor '${payload.doctorId}' not found.`);
     }
 
@@ -463,8 +479,8 @@ export class HospitalService {
       .execute();
   }
 
-  async verifyAppointment(patientCode?: string, phoneNumber?: string): Promise<any | null> {
-    const patient = await this.lookupPatient(patientCode, phoneNumber);
+  async verifyAppointment(patientCode?: string, phoneNumber?: string, domainId?: string | null): Promise<any | null> {
+    const patient = await this.lookupPatient(patientCode, phoneNumber, domainId);
     if (!patient) {
       return null;
     }
@@ -487,6 +503,8 @@ export class HospitalService {
     status?: string;
     patientCode?: string;
     phoneNumber?: string;
+    /** One hospital's appointments (by the doctor's hospital). */
+    domainId?: string | null;
   }): Promise<any[]> {
     const query = this.appointmentRepository
       .createQueryBuilder('appointment')
@@ -531,6 +549,10 @@ export class HospitalService {
 
     if (filters.phoneNumber) {
       query.andWhere('patient.PhoneNumber LIKE :phoneSuffix', { phoneSuffix: `%${phoneLast10(filters.phoneNumber)}` });
+    }
+
+    if (filters.domainId) {
+      query.andWhere('doctor.DomainId = :domainId', { domainId: filters.domainId });
     }
 
     return query
@@ -616,8 +638,8 @@ export class HospitalService {
     return this.getAppointmentDetails(appointmentId);
   }
 
-  async getBilling(patientCode?: string, phoneNumber?: string): Promise<BillingEntity[]> {
-    const patient = await this.lookupPatient(patientCode, phoneNumber);
+  async getBilling(patientCode?: string, phoneNumber?: string, domainId?: string | null): Promise<BillingEntity[]> {
+    const patient = await this.lookupPatient(patientCode, phoneNumber, domainId);
     if (!patient) {
       return [];
     }
@@ -628,8 +650,8 @@ export class HospitalService {
     });
   }
 
-  async getLabReports(patientCode?: string, phoneNumber?: string): Promise<LabReportEntity[]> {
-    const patient = await this.lookupPatient(patientCode, phoneNumber);
+  async getLabReports(patientCode?: string, phoneNumber?: string, domainId?: string | null): Promise<LabReportEntity[]> {
+    const patient = await this.lookupPatient(patientCode, phoneNumber, domainId);
     if (!patient) {
       return [];
     }
@@ -2123,6 +2145,20 @@ export class HospitalService {
     return this.getAppointmentDetails(appointmentId);
   }
 
+  /** The hospital (domain) an appointment belongs to: its doctor's. Null if unknown. */
+  async appointmentDomainId(appointmentId: string): Promise<string | null> {
+    const appointment = await this.appointmentRepository.findOne({ where: { appointmentId } });
+    return appointment ? this.doctorDomainId(appointment.doctorId) : null;
+  }
+
+  async doctorDomainId(doctorId: string): Promise<string | null> {
+    return (await this.doctorRepository.findOne({ where: { doctorId } }))?.domainId ?? null;
+  }
+
+  async patientDomainId(patientId: string): Promise<string | null> {
+    return (await this.patientRepository.findOne({ where: { patientId } }))?.domainId ?? null;
+  }
+
   /** A patient's appointment by its spoken reference (last 6 characters of the code). */
   async findPatientAppointmentByReference(patientId: string, reference: string): Promise<AppointmentEntity | null> {
     const ref = reference.replace(/[^a-z0-9]/gi, '').toUpperCase();
@@ -2206,4 +2242,13 @@ export function toTimeText(value: unknown): string {
   if (value instanceof Date) return `${pad2(value.getHours())}:${pad2(value.getMinutes())}:${pad2(value.getSeconds())}`;
   const text = String(value ?? '');
   return /^\d{2}:\d{2}$/.test(text) ? `${text}:00` : text.slice(0, 8);
+}
+
+/** Limit a patient query to one hospital (no-op without a domain). */
+function inDomain(query: SelectQueryBuilder<PatientEntity>, domainId?: string | null): SelectQueryBuilder<PatientEntity> {
+  return domainId ? query.andWhere('patient.DomainId = :patientDomainId', { patientDomainId: domainId }) : query;
+}
+
+function sameId(a: string | null | undefined, b: string | null | undefined): boolean {
+  return Boolean(a && b) && String(a).toLowerCase() === String(b).toLowerCase();
 }

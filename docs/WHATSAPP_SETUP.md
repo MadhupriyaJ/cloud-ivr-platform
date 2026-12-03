@@ -42,6 +42,7 @@ values must stay in this order; the wording can change.
 | `appointment_details` | Utility | {{1}}: {{2}} has an appointment with {{3}} ({{4}}) on {{5}} at {{6}}. Booking reference {{7}}. To change it, please call us. |
 | `appointment_reminder` | Utility | {{1}}: reminder of the appointment for {{2}} with {{3}} ({{4}}) on {{5}} at {{6}}. Booking reference {{7}}. To change it, please call us. |
 | `lab_otp` | **Authentication** | Meta's fixed text ("{{1}} is your verification code…") with a **Copy code** button |
+| `phone_otp` | **Authentication** | Meta's fixed text ("{{1}} is your verification code…") with a **Copy code** button. Sent before any booking, cancellation or bank query |
 | `lab_link` | Utility | Your lab report is ready. Open this secure link (valid for {{1}} hours) and enter the date of birth on file: {{2}} |
 
 Values: {{1}} hospital name (`HOSPITAL_NAME`), {{2}} patient name, {{3}} doctor,

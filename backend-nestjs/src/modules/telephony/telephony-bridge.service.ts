@@ -403,13 +403,14 @@ export class TelephonyBridgeService {
         callerPhone: context.from,
         conversationId: started.session.conversationId,
         organizationName: started.organizationName,
+        domainId: started.session.domainId,
       });
       this.callToolkits.set(clientId, toolkit);
     }
     const tools = toolkit ? [...toolkit.definitions(), ESCALATE_TO_HUMAN_TOOL] : [ESCALATE_TO_HUMAN_TOOL];
     const allowedTools = new Set(tools.map((tool) => tool.name));
     const directory = toolkit
-      ? await toolkit.directoryContext(started.organizationName)
+      ? await toolkit.directoryContext(clientId)
       : { instructions: '', vocabulary: '' };
     const menuHint = context.menuIntent
       ? `The caller chose "${context.menuIntent}" from the keypad menu before you answered; start by helping with that.`

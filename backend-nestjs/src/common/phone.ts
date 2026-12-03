@@ -16,9 +16,62 @@ export function defaultCountryCode(): string {
   return /^\+\d{1,3}$/.test(value) ? value : '+91';
 }
 
+/*
+ * Digits as callers say them. The model is asked for digits, but sometimes
+ * passes words through ("nine eight double seven…", "onbadhu ettu…"), which
+ * used to be refused as "heard 0 digits" and made the caller repeat.
+ */
+const DIGIT_WORDS: Record<string, string> = {
+  // English
+  zero: '0', oh: '0', o: '0', nil: '0', one: '1', two: '2', to: '2', too: '2', three: '3', four: '4', for: '4',
+  five: '5', six: '6', seven: '7', eight: '8', nine: '9', niner: '9',
+  // Tamil, as transliterated in English letters
+  poojyam: '0', pujyam: '0', pujjiyam: '0', poojiyam: '0', saibar: '0', siphar: '0', zeero: '0',
+  onnu: '1', ondru: '1', onru: '1', rendu: '2', irandu: '2', randu: '2', moonu: '3', munu: '3', moondru: '3', mundru: '3',
+  naalu: '4', nalu: '4', naangu: '4', nangu: '4', anju: '5', aindhu: '5', ainthu: '5', aaru: '6', aru: '6',
+  ezhu: '7', elu: '7', yezhu: '7', ettu: '8', yettu: '8', onbadhu: '9', onpathu: '9', ombodhu: '9', onbathu: '9',
+  // Tamil script
+  'பூஜ்ஜியம்': '0', 'பூஜ்யம்': '0', 'சைபர்': '0', 'ஒன்று': '1', 'ஒண்ணு': '1', 'இரண்டு': '2', 'ரெண்டு': '2',
+  'மூன்று': '3', 'மூணு': '3', 'நான்கு': '4', 'நாலு': '4', 'ஐந்து': '5', 'அஞ்சு': '5', 'ஆறு': '6',
+  'ஏழு': '7', 'எட்டு': '8', 'ஒன்பது': '9',
+};
+const REPEAT_WORDS: Record<string, number> = { double: 2, triple: 3, 'டபுள்': 2, 'டிரிபிள்': 3 };
+const TAMIL_DIGITS = '௦௧௨௩௪௫௬௭௮௯';
+
+/** Words and Tamil numerals → digits ("double nine eight" → "998"); other text is kept as it is. */
+export function spokenToDigits(text: string): string {
+  const tokens = String(text)
+    .replace(/[௦-௯]/g, (glyph) => String(TAMIL_DIGITS.indexOf(glyph)))
+    .toLowerCase()
+    .split(/[\s,.;:\-_/]+/)
+    .filter(Boolean);
+  let out = '';
+  let repeat = 1;
+  for (const token of tokens) {
+    if (REPEAT_WORDS[token]) {
+      repeat = REPEAT_WORDS[token];
+      continue;
+    }
+    const digits = DIGIT_WORDS[token] ?? (/^\d+$/.test(token) ? token : '');
+    if (!digits) continue;
+    // "double 9" repeats the next digit only, not a whole group ("double 98" = "998").
+    out += digits[0].repeat(repeat) + digits.slice(1);
+    repeat = 1;
+  }
+  return out;
+}
+
+/** The 10 digits as they should be read back to the caller: "9 1 2 3 4, 5 6 7 8 0". */
+export function readBackDigits(e164: string): string {
+  const last10 = phoneLast10(e164);
+  return `${last10.slice(0, 5).split('').join(' ')}, ${last10.slice(5).split('').join(' ')}`;
+}
+
 export function normalizeMobile(raw: string | null | undefined, countryCode = defaultCountryCode()): PhoneCheck {
-  const text = String(raw ?? '').trim();
+  let text = String(raw ?? '').trim();
   if (!text) return { ok: false, reason: 'No phone number given.' };
+  // Spoken words or Tamil numerals: turn them into digits first.
+  if (/[a-z஀-௿]/i.test(text)) text = (text.startsWith('+') ? '+' : '') + spokenToDigits(text);
   const digits = text.replace(/\D/g, '');
   const country = countryCode.replace('+', '');
 

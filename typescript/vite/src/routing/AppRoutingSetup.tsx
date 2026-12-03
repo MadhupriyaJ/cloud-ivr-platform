@@ -15,6 +15,7 @@ import {
   PromptsToolsPage,
   HospitalWorkspacePage,
   BankingWorkspacePage,
+  IntegrationsPage,
   IvrFlowsPage,
   IvrFlowDetailPage,
   ApiEndpointsPage,
@@ -68,6 +69,7 @@ const AppRoutingSetup = (): ReactElement => {
           <Route path="/ivr/prompts-tools" element={guard(['ivr_config:read'], <PromptsToolsPage />)} />
           <Route path="/ivr/hospital" element={guard(['doctors:read'], <HospitalWorkspacePage />)} />
           <Route path="/ivr/banking" element={guard(['bank_customers:read'], <BankingWorkspacePage />)} />
+          <Route path="/ivr/integrations" element={guard(['integrations:manage'], <IntegrationsPage />)} />
           <Route path="/ivr/users" element={guard(['users:read'], <UsersPage />)} />
           <Route path="/ivr/audit-log" element={guard(['audit:read'], <AuditLogPage />)} />
           <Route path="/ivr/recordings" element={guard(['recordings:read'], <RecordingsPage />)} />

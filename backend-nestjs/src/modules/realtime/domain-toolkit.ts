@@ -17,6 +17,11 @@ export type ToolCallContext = {
   callerPhone?: string;
   conversationId?: string;
   organizationName: string;
+  /**
+   * The domain being called. Each domain has its own data and its own
+   * connection to the client's system (HMS / CBS), resolved from this id.
+   */
+  domainId?: string;
 };
 
 export type ToolResult = Record<string, unknown>;
@@ -31,8 +36,8 @@ export interface DomainToolkit {
   definitions(): RealtimeTool[];
   /** Workflow rules added to the domain's own instructions. */
   instructions(now?: Date): string;
-  /** Per-call facts (directory, products) and speech-to-text vocabulary. */
-  directoryContext(organizationName: string): Promise<{ instructions: string; vocabulary: string }>;
+  /** Per-call facts (directory, products) and speech-to-text vocabulary, for the session started with `key`. */
+  directoryContext(key: string): Promise<{ instructions: string; vocabulary: string }>;
   startSession(key: string, context: ToolCallContext): void;
   endSession(key: string): void;
   /** The caller started a new turn (used by "read back, then yes" gates). */

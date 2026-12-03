@@ -4,9 +4,10 @@ import { DomainToolkit, ToolCallContext, ToolkitDomain, ToolResult, normalizeInd
 import { AuditService } from '../audit/audit.service';
 import { TelemetryService } from '../../common/telemetry';
 import { normalizeMobile } from '../../common/phone';
+import { confirmSpokenNumber, PhoneConfirmationState } from '../realtime/phone-confirmation';
+import { OtpSessionState, PhoneOtpService } from '../verification/phone-otp.service';
 import { maskPhone } from '../../common/masking';
 import {
-  CBS_ADAPTER,
   CardBlockReason,
   CbsAccount,
   CbsAdapter,
@@ -15,6 +16,8 @@ import {
   VerificationFactor,
 } from './cbs/cbs.types';
 import { MockCbsAdapter } from './cbs/mock-cbs.adapter';
+import { CbsAdapters } from './cbs/cbs-adapters';
+import { AdapterDirectory, asDirectory } from '../integrations/per-domain-adapters';
 import { cbsIdempotencyKey } from './cbs/http-cbs.adapter';
 
 /**
@@ -33,7 +36,9 @@ import { cbsIdempotencyKey } from './cbs/http-cbs.adapter';
  * - there are no money-movement tools at all: transfers are never done by IVR.
  */
 
-type BankSession = ToolCallContext & {
+type BankSession = ToolCallContext & PhoneConfirmationState & OtpSessionState & {
+  /** The core banking system of the domain being called (resolved once per call). */
+  cbs?: Promise<CbsAdapter>;
   /** Verified this call: may hear balances and make requests. */
   customer?: CbsCustomer;
   failedVerifications: number;
@@ -66,6 +71,8 @@ const TOOLS: RealtimeTool[] = [
         date_of_birth: { type: 'string', description: 'YYYY-MM-DD.' },
         card_last4: { type: 'string', description: 'Last 4 digits of any of their cards.' },
         customer_id: { type: 'string', description: 'Customer ID as printed on the passbook, e.g. BNK-1001.' },
+        otp_code: { type: 'string', description: 'The 6-digit verification code the caller read out, digits only. Only after a code was sent.' },
+        resend_otp: { type: 'boolean', description: 'True to send a new code when the caller did not receive it.' },
       },
     },
   },
@@ -147,14 +154,22 @@ export class BankingToolsService implements DomainToolkit {
   readonly industry = 'banking';
   private readonly logger = new Logger(BankingToolsService.name);
   private readonly sessions = new Map<string, BankSession>();
-  private readonly cbs: CbsAdapter;
+  /** Each bank domain's own core banking system (CbsAdapters); tests may pass one adapter. */
+  private readonly directory: AdapterDirectory<CbsAdapter>;
 
   constructor(
-    @Optional() @Inject(CBS_ADAPTER) cbsAdapter?: CbsAdapter,
+    @Optional() @Inject(CbsAdapters) cbs?: CbsAdapter | AdapterDirectory<CbsAdapter>,
     @Optional() private readonly audit?: AuditService,
     @Optional() private readonly telemetry?: TelemetryService,
+    @Optional() private readonly otp?: PhoneOtpService,
   ) {
-    this.cbs = cbsAdapter ?? new MockCbsAdapter();
+    this.directory = asDirectory<CbsAdapter>(cbs ?? new MockCbsAdapter());
+  }
+
+  /** The CBS of this call's domain, looked up once and kept for the call. */
+  private adapterFor(session: BankSession): Promise<CbsAdapter> {
+    session.cbs ??= this.directory.forDomain(session.domainId);
+    return session.cbs;
   }
 
   appliesTo(domain: ToolkitDomain): boolean {
@@ -178,7 +193,8 @@ export class BankingToolsService implements DomainToolkit {
       'You are the bank\'s phone assistant. Use the tools for every fact about accounts, balances, transactions, cards, requests and loans. Never invent a number, amount or status.',
       'Tool arguments are always in English letters and digits: dates as YYYY-MM-DD, last-4 digits as four digits.',
       'Before anything about the caller\'s accounts, verify them: call verify_customer with the registered mobile number, then ask for ONE of date of birth, the last 4 digits of their card, or their customer ID, and call verify_customer again with it. Ask for only one factor at a time.',
-      'Read a mobile number back digit by digit and wait for a yes before using it.',
+      'Every mobile number must be proven before anything is booked, cancelled, changed or read out: after the caller confirms the number, the tool sends a 6-digit code to it (needs_otp, otp_sent). Ask the caller to read the code, then call the same tool again with the same number and otp_code. Never say or guess the code yourself. If otp_wrong, ask again; if they did not get it, call with resend_otp true. If otp_unavailable or otp_rate_limited, apologise and offer a staff member. Callers say only the 10-digit number: never ask for +91 or a country code. If the caller says something that is not a mobile number (for example 1234), the tool says it is invalid: tell them it is not a phone number and ask for their correct 10-digit mobile number.',
+      'When the caller says a mobile number, call the tool with it right away; do not read it back yourself first. The tool returns needs_number_confirmation with read_back.mobile: read those digits back, wait for a yes, then call the same tool again with the same number. If a tool says the number is invalid, ask for it again digit by digit.',
       'If verify_customer returns locked, do not try again: apologise and call escalate_to_human.',
       'Never ask for or accept a full card number, CVV, PIN, OTP, password or net-banking login. If the caller starts to say one, stop them: the bank never asks for these. Never say a full account or card number; refer to them by their last 4 digits.',
       'A lost or stolen card is urgent: verify quickly, then block the card before anything else.',
@@ -191,13 +207,16 @@ export class BankingToolsService implements DomainToolkit {
     ].join(' ');
   }
 
-  async directoryContext(organizationName: string): Promise<{ instructions: string; vocabulary: string }> {
+  async directoryContext(key: string): Promise<{ instructions: string; vocabulary: string }> {
+    const session = this.sessions.get(key);
+    const organizationName = session?.organizationName ?? 'The bank';
     const vocabulary = [
       `${organizationName}.`,
       'Savings account, current account, fixed deposit, debit card, credit card, cheque book, account statement, EMI, home loan, RuPay, Visa, Mastercard.',
     ].join(' ');
     try {
-      const profile = await this.cbs.getBankProfile();
+      if (!session) throw new Error('No session.');
+      const profile = await (await this.adapterFor(session)).getBankProfile();
       const parts = [
         profile.products.length ? `${organizationName} offers: ${profile.products.join(', ')}.` : '',
         profile.branches.length
@@ -249,7 +268,7 @@ export class BankingToolsService implements DomainToolkit {
     if (!session) return { ok: false, error: 'No active call session.' };
     const started = Date.now();
     try {
-      const result = await this.run(session, name, args || {});
+      const result = await this.run(session, await this.adapterFor(session), name, args || {});
       this.auditToolCall(session, name, result);
       this.telemetry?.metric('tool.duration_ms', Date.now() - started, { tool: name, ok: result.ok !== false });
       return result;
@@ -265,24 +284,24 @@ export class BankingToolsService implements DomainToolkit {
     }
   }
 
-  private async run(session: BankSession, name: string, args: Record<string, any>): Promise<ToolResult> {
+  private async run(session: BankSession, cbs: CbsAdapter, name: string, args: Record<string, any>): Promise<ToolResult> {
     switch (name) {
       case 'verify_customer':
-        return this.verifyCustomer(session, args);
+        return this.verifyCustomer(cbs, session, args);
       case 'get_account_balance':
-        return this.withCustomer(session, (customer) => this.balances(customer, args));
+        return this.withCustomer(session, (customer) => this.balances(cbs, customer, args));
       case 'get_recent_transactions':
-        return this.withCustomer(session, (customer) => this.transactions(customer, args));
+        return this.withCustomer(session, (customer) => this.transactions(cbs, customer, args));
       case 'block_card':
-        return this.withCustomer(session, (customer) => this.blockCard(session, customer, args));
+        return this.withCustomer(session, (customer) => this.blockCard(cbs, session, customer, args));
       case 'request_cheque_book':
-        return this.withCustomer(session, (customer) => this.chequeBook(session, customer, args));
+        return this.withCustomer(session, (customer) => this.chequeBook(cbs, session, customer, args));
       case 'request_statement':
-        return this.withCustomer(session, (customer) => this.statement(session, customer, args));
+        return this.withCustomer(session, (customer) => this.statement(cbs, session, customer, args));
       case 'list_service_requests':
-        return this.withCustomer(session, (customer) => this.serviceRequests(customer));
+        return this.withCustomer(session, (customer) => this.serviceRequests(cbs, customer));
       case 'get_loan_status':
-        return this.withCustomer(session, (customer) => this.loans(customer));
+        return this.withCustomer(session, (customer) => this.loans(cbs, customer));
       default:
         return { ok: false, error: `Unknown tool ${name}. This line cannot do that; offer a staff member.` };
     }
@@ -290,12 +309,18 @@ export class BankingToolsService implements DomainToolkit {
 
   /* ───────────────────────────── identity ───────────────────────────── */
 
-  private async verifyCustomer(session: BankSession, args: Record<string, any>): Promise<ToolResult> {
+  private async verifyCustomer(cbs: CbsAdapter, session: BankSession, args: Record<string, any>): Promise<ToolResult> {
     if (session.failedVerifications >= MAX_VERIFY_ATTEMPTS) return lockedResult();
 
     const rawPhone = String(args.phone_number || '').trim() || session.callerPhone || '';
     const phone = normalizeMobile(rawPhone);
-    if (!phone.ok) return { ok: false, invalid_number: true, error: `${phone.reason} Ask for the registered mobile number again, digit by digit.` };
+    if (!phone.ok) return { ok: false, invalid_number: true, error: `${phone.reason} That is not a valid mobile number. Tell the caller so and ask for their correct 10-digit mobile number (Indian mobiles start with 6, 7, 8 or 9; no +91 needed), digit by digit.` };
+    // A number the caller said is read back and confirmed before it is used (caller ID is not).
+    const unconfirmed = confirmSpokenNumber(session, phone.e164, Boolean(String(args.phone_number || '').trim()));
+    if (unconfirmed) return unconfirmed;
+    // Then a one-time code proves the caller has that phone (before anything about the customer is looked up).
+    const unproven = await this.otp?.require(session, phone.e164, { code: args.otp_code, resend: Boolean(args.resend_otp) });
+    if (unproven) return unproven;
 
     const factor: VerificationFactor = {};
     const dob = String(args.date_of_birth || '').trim();
@@ -312,7 +337,7 @@ export class BankingToolsService implements DomainToolkit {
     if (code) factor.customerCode = code.slice(0, 30);
 
     if (!factor.dateOfBirth && !factor.cardLast4 && !factor.customerCode) {
-      const customers = await this.cbs.findCustomersByPhone(phone.e164);
+      const customers = await cbs.findCustomersByPhone(phone.e164);
       if (!customers.length) {
         return {
           ok: true,
@@ -329,10 +354,10 @@ export class BankingToolsService implements DomainToolkit {
       };
     }
 
-    const result = await this.cbs.verifyCustomer(phone.e164, factor);
+    const result = await cbs.verifyCustomer(phone.e164, factor);
     if (result.verified) {
       session.customer = result.customer;
-      const [accounts, cards] = await Promise.all([this.cbs.listAccounts(result.customer.customerId), this.cbs.listCards(result.customer.customerId)]);
+      const [accounts, cards] = await Promise.all([cbs.listAccounts(result.customer.customerId), cbs.listCards(result.customer.customerId)]);
       return {
         ok: true,
         verified: true,
@@ -373,8 +398,8 @@ export class BankingToolsService implements DomainToolkit {
 
   /* ───────────────────────────── read ───────────────────────────── */
 
-  private async balances(customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
-    const accounts = await this.cbs.listAccounts(customer.customerId);
+  private async balances(cbs: CbsAdapter, customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
+    const accounts = await cbs.listAccounts(customer.customerId);
     const wanted = last4Of(args.account_last4);
     const chosen = wanted ? accounts.filter((account) => account.last4 === wanted) : accounts;
     if (!chosen.length) return noSuchAccount(wanted, accounts);
@@ -393,12 +418,12 @@ export class BankingToolsService implements DomainToolkit {
     };
   }
 
-  private async transactions(customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
-    const accounts = (await this.cbs.listAccounts(customer.customerId)).filter((account) => account.accountType !== 'fixed_deposit');
+  private async transactions(cbs: CbsAdapter, customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
+    const accounts = (await cbs.listAccounts(customer.customerId)).filter((account) => account.accountType !== 'fixed_deposit');
     const pick = pickAccount(accounts, args.account_last4);
     if ('result' in pick) return pick.result;
     const count = Math.max(1, Math.min(Math.floor(Number(args.count) || 5), MAX_TRANSACTIONS));
-    const rows = await this.cbs.getRecentTransactions(pick.account.accountId, count);
+    const rows = await cbs.getRecentTransactions(pick.account.accountId, count);
     return {
       ok: true,
       account_last4: pick.account.last4,
@@ -412,8 +437,8 @@ export class BankingToolsService implements DomainToolkit {
     };
   }
 
-  private async serviceRequests(customer: CbsCustomer): Promise<ToolResult> {
-    const rows = await this.cbs.listServiceRequests(customer.customerId);
+  private async serviceRequests(cbs: CbsAdapter, customer: CbsCustomer): Promise<ToolResult> {
+    const rows = await cbs.listServiceRequests(customer.customerId);
     return {
       ok: true,
       requests: rows.slice(0, 5).map((row) => ({
@@ -427,8 +452,8 @@ export class BankingToolsService implements DomainToolkit {
     };
   }
 
-  private async loans(customer: CbsCustomer): Promise<ToolResult> {
-    const rows = await this.cbs.listLoans(customer.customerId);
+  private async loans(cbs: CbsAdapter, customer: CbsCustomer): Promise<ToolResult> {
+    const rows = await cbs.listLoans(customer.customerId);
     if (!rows.length) return { ok: true, loans: [], message: 'The customer has no loans with the bank.' };
     return {
       ok: true,
@@ -447,10 +472,10 @@ export class BankingToolsService implements DomainToolkit {
 
   /* ───────────────────────────── changes ───────────────────────────── */
 
-  private async blockCard(session: BankSession, customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
+  private async blockCard(cbs: CbsAdapter, session: BankSession, customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
     const reason = String(args.reason || '').toLowerCase() as CardBlockReason;
     if (!BLOCK_REASONS.includes(reason)) return { ok: false, error: `reason must be one of ${BLOCK_REASONS.join(', ')}.` };
-    const cards = await this.cbs.listCards(customer.customerId);
+    const cards = await cbs.listCards(customer.customerId);
     const wanted = last4Of(args.card_last4);
     const card = cards.find((item) => item.last4 === wanted);
     if (!card) {
@@ -471,7 +496,7 @@ export class BankingToolsService implements DomainToolkit {
     });
     if (gate) return gate;
 
-    const blocked = await this.cbs.blockCard(card.cardId, reason, cbsIdempotencyKey('block', session.conversationId ?? customer.customerId, card.cardId));
+    const blocked = await cbs.blockCard(card.cardId, reason, cbsIdempotencyKey('block', session.conversationId ?? customer.customerId, card.cardId));
     return {
       ok: true,
       blocked: true,
@@ -482,8 +507,8 @@ export class BankingToolsService implements DomainToolkit {
     };
   }
 
-  private async chequeBook(session: BankSession, customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
-    const accounts = (await this.cbs.listAccounts(customer.customerId)).filter((account) => ['savings', 'current'].includes(account.accountType));
+  private async chequeBook(cbs: CbsAdapter, session: BankSession, customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
+    const accounts = (await cbs.listAccounts(customer.customerId)).filter((account) => ['savings', 'current'].includes(account.accountType));
     const pick = pickAccount(accounts, args.account_last4);
     if ('result' in pick) return pick.result;
     const leaves = Number(args.leaves) === 50 ? 50 : 25;
@@ -496,7 +521,7 @@ export class BankingToolsService implements DomainToolkit {
     });
     if (gate) return gate;
 
-    const request = await this.cbs.createServiceRequest({
+    const request = await cbs.createServiceRequest({
       customerId: customer.customerId,
       kind: 'cheque_book',
       accountId: pick.account.accountId,
@@ -506,7 +531,7 @@ export class BankingToolsService implements DomainToolkit {
     return { ok: true, requested: true, reference: request.reference, status: request.status, message: 'Give the reference letter by letter.' };
   }
 
-  private async statement(session: BankSession, customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
+  private async statement(cbs: CbsAdapter, session: BankSession, customer: CbsCustomer, args: Record<string, any>): Promise<ToolResult> {
     const from = String(args.from_date || '').trim();
     const to = String(args.to_date || '').trim();
     if (!isRealDate(from) || !isRealDate(to)) return { ok: false, error: 'from_date and to_date must be real dates as YYYY-MM-DD.' };
@@ -514,7 +539,7 @@ export class BankingToolsService implements DomainToolkit {
     const today = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
     if (to > today) return { ok: false, error: 'A statement cannot include future dates.' };
 
-    const accounts = await this.cbs.listAccounts(customer.customerId);
+    const accounts = await cbs.listAccounts(customer.customerId);
     const pick = pickAccount(accounts, args.account_last4);
     if ('result' in pick) return pick.result;
     const details = { fromDate: from, toDate: to, delivery: 'registered_email' };
@@ -527,7 +552,7 @@ export class BankingToolsService implements DomainToolkit {
     });
     if (gate) return gate;
 
-    const request = await this.cbs.createServiceRequest({
+    const request = await cbs.createServiceRequest({
       customerId: customer.customerId,
       kind: 'statement',
       accountId: pick.account.accountId,

@@ -10,6 +10,8 @@ export type ServerMessage =
   | { type: 'tool_result'; name: string; result: Record<string, any> }
   | { type: 'escalated'; escalationId: string; status: string }
   | { type: 'escalation_failed'; text: string }
+  /** Test mode only: the verification code, shown because no SMS/WhatsApp provider is configured. */
+  | { type: 'dev_otp'; mobile: string; code: string }
   | { type: 'error'; text: string };
 
 export type ClientMessage =

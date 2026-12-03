@@ -44,6 +44,7 @@ export const MENU_SIDEBAR: TMenuConfig = [
     icon: 'setting',
     children: [
       { title: 'IVR Setup', path: '/domains' },
+      { title: 'Integrations', path: '/ivr/integrations' },
       { title: 'Intents & Rules', path: '/ivr/intents-rules' },
       { title: 'Prompts & Tools', path: '/ivr/prompts-tools' }
     ]
@@ -79,6 +80,7 @@ export const MENU_PERMISSIONS: Record<string, string[]> = {
   '/ivr/escalation-console': ['escalations:read'],
   '/ivr/agents': ['agents:read'],
   '/domains': ['ivr_config:read'],
+  '/ivr/integrations': ['integrations:manage'],
   '/ivr/intents-rules': ['ivr_config:read'],
   '/ivr/prompts-tools': ['ivr_config:read'],
   '/ivr/users': ['users:read'],

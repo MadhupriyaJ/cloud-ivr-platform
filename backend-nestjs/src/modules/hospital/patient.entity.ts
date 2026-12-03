@@ -14,6 +14,13 @@ export class PatientEntity {
   @Column({ name: 'PhoneNumber', type: 'nvarchar', length: 30 })
   phoneNumber!: string;
 
+  /**
+   * The hospital (domain) this patient registered with (015_domain_data.sql).
+   * The same mobile at two hospitals is two separate patients.
+   */
+  @Column({ name: 'DomainId', type: 'uniqueidentifier', nullable: true })
+  domainId!: string | null;
+
   @Column({ name: 'Email', type: 'nvarchar', length: 180, nullable: true })
   email!: string | null;
 

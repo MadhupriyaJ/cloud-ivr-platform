@@ -163,7 +163,7 @@ function ConversationLine({ entry }: { entry: TranscriptEntry }) {
 const DomainTestPage = () => {
   const { domainId } = useParams();
   const navigate = useNavigate();
-  const { status, entries, toolResults, assistantSpeaking, start, stop, escalate, clearLogs } = useRealtimeIvr();
+  const { status, entries, toolResults, assistantSpeaking, testCode, start, stop, escalate, clearLogs } = useRealtimeIvr();
   const [domains, setDomains] = useState<DomainConfig[]>([]);
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [loadError, setLoadError] = useState('');
@@ -286,6 +286,14 @@ const DomainTestPage = () => {
       <div className="grid gap-5">
         <div className="card border border-gray-200 shadow-none dark:border-coal-100">
           <div className="card-body flex flex-col gap-4">
+            {testCode && (
+              <div className="rounded-xl border border-warning/40 bg-warning-light p-4 flex flex-wrap items-center gap-3">
+                <span className="text-sm text-gray-800">
+                  Test mode: verification code sent to {testCode.mobile} (no SMS/WhatsApp provider yet). Say it to the assistant:
+                </span>
+                <span className="font-mono text-2xl font-semibold tracking-[0.3em] text-gray-900">{testCode.code}</span>
+              </div>
+            )}
             <div className="grid gap-3 md:grid-cols-3">
               <div className="rounded-xl border border-gray-200 bg-light p-4">
                 <div className="text-xs text-gray-600">Call</div>

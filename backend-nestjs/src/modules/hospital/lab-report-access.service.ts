@@ -2,7 +2,9 @@ import { Inject, Injectable, Logger, OnModuleInit, Optional } from '@nestjs/comm
 import { InjectRepository } from '@nestjs/typeorm';
 import { createHmac, randomInt } from 'crypto';
 import { Column, Entity, LessThan, PrimaryGeneratedColumn, Repository } from 'typeorm';
-import { HMS_ADAPTER, HmsAdapter, HmsPatient } from './hms/hms.types';
+import { HmsAdapter, HmsPatient } from './hms/hms.types';
+import { HmsAdapters } from './hms/hms-adapters';
+import { AdapterDirectory, asDirectory } from '../integrations/per-domain-adapters';
 import { SmsService } from '../notifications/sms.service';
 import { AuditService } from '../audit/audit.service';
 import { RateLimiterService } from '../../common/rate-limiter';
@@ -53,6 +55,10 @@ export class ReportAccessLinkEntity {
 
   @Column({ name: 'PatientCode', type: 'nvarchar', length: 64 })
   patientCode!: string;
+
+  /** Hospital (domain) whose HMS holds the report (015_domain_data.sql). */
+  @Column({ name: 'DomainId', type: 'uniqueidentifier', nullable: true })
+  domainId!: string | null;
 
   @Column({ name: 'ConversationId', type: 'uniqueidentifier', nullable: true })
   conversationId!: string | null;
@@ -113,12 +119,16 @@ export class LabReportAccessService implements OnModuleInit {
   constructor(
     @InjectRepository(OtpChallengeEntity) private readonly otps: Repository<OtpChallengeEntity>,
     @InjectRepository(ReportAccessLinkEntity) private readonly links: Repository<ReportAccessLinkEntity>,
-    @Inject(HMS_ADAPTER) private readonly hms: HmsAdapter,
+    @Inject(HmsAdapters) hms: HmsAdapter | AdapterDirectory<HmsAdapter>,
     private readonly sms: SmsService,
     private readonly audit: AuditService,
     private readonly rateLimiter: RateLimiterService,
     @Optional() private readonly dataProtection?: DataProtectionService,
-  ) {}
+  ) {
+    this.hmsDirectory = asDirectory(hms);
+  }
+
+  private readonly hmsDirectory: AdapterDirectory<HmsAdapter>;
 
   onModuleInit(): void {
     this.dataProtection?.registerPurger('otp_challenges', async (cutoff) => (await this.otps.delete({ createdAt: LessThan(cutoff) })).affected ?? 0);
@@ -164,7 +174,8 @@ export class LabReportAccessService implements OnModuleInit {
   }
 
   /** Check the code; on success text the report link. */
-  async verifyOtpAndSendLink(patient: HmsPatient, code: string, conversationId?: string, appBaseUrl = publicAppUrl()): Promise<Record<string, unknown>> {
+  /** `domainId`: the hospital of the call; the link reads the report from that hospital's HMS. */
+  async verifyOtpAndSendLink(patient: HmsPatient, code: string, conversationId?: string, appBaseUrl = publicAppUrl(), domainId?: string): Promise<Record<string, unknown>> {
     const policy = reportPolicy();
     const digits = String(code || '').replace(/\D/g, '');
     const challenge = (await this.otps.find({ where: { patientId: patient.patientId, purpose: 'lab_report' }, order: { createdAt: 'DESC' }, take: 1 }))[0];
@@ -187,6 +198,7 @@ export class LabReportAccessService implements OnModuleInit {
         tokenHash: sha256Hex(token),
         patientId: patient.patientId,
         patientCode: patient.patientCode,
+        domainId: domainId ?? null,
         conversationId: conversationId ?? null,
         expiresAt: new Date(now.getTime() + policy.linkTtlHours * 3_600_000),
         maxViews: policy.linkMaxViews,
@@ -219,7 +231,8 @@ export class LabReportAccessService implements OnModuleInit {
       this.audit.record({ action: 'lab_report.view', resourceType: 'report_link', resourceId: link?.linkId ?? '-', outcome: 'denied', category: 'security', actor: { type: 'anonymous' } });
       return { state: 'invalid' };
     }
-    const patient = await this.hms.getPatient(link.patientId).catch(() => null);
+    const hms = await this.hmsDirectory.forDomain(link.domainId);
+    const patient = await hms.getPatient(link.patientId).catch(() => null);
     if (patient?.dateOfBirth) {
       if (!dateOfBirth) return { state: 'ask_dob' };
       if (String(dateOfBirth).slice(0, 10) !== toDateOnly(patient.dateOfBirth)) {
@@ -229,7 +242,7 @@ export class LabReportAccessService implements OnModuleInit {
         return { state: 'wrong_dob', attemptsLeft: Math.max(0, policy.linkMaxFailedChecks - failedChecks) };
       }
     }
-    const reports = await this.hms.getLabReports(link.patientCode);
+    const reports = await hms.getLabReports(link.patientCode);
     await this.links.update({ linkId: link.linkId }, { viewCount: link.viewCount + 1, lastViewedAt: now });
     this.audit.record({ action: 'lab_report.view', resourceType: 'patient', resourceId: link.patientId, category: 'data_access', actor: { type: 'caller', id: `link:${link.linkId}` }, metadata: { reports: reports.length } });
     return {

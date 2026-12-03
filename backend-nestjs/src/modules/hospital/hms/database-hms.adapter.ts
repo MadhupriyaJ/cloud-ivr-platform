@@ -8,7 +8,11 @@ const IDEMPOTENCY_TTL_MS = 10 * 60_000;
 /**
  * The hospital database that ships with this platform (HospitalService), as
  * an HMS. Behaviour is exactly what the voice tools did before the adapter
- * layer existed; the only addition is booking idempotency.
+ * layer existed, plus booking idempotency.
+ *
+ * Bound to one hospital (`domainId`): it only reads and writes that domain's
+ * doctors, patients and appointments. Without a domain (health checks, old
+ * single-hospital callers) it sees every hospital.
  */
 export class DatabaseHmsAdapter implements HmsAdapter {
   readonly provider = 'database';
@@ -31,14 +35,15 @@ export class DatabaseHmsAdapter implements HmsAdapter {
       | 'getBilling'
     >,
     private readonly patients: Pick<Repository<PatientEntity>, 'createQueryBuilder'> & Partial<Pick<Repository<PatientEntity>, 'findOne' | 'query'>>,
+    readonly domainId: string | null = null,
   ) {}
 
   async findPatientByPhone(phone: string) {
     const last10 = String(phone || '').replace(/\D/g, '').slice(-10);
     if (last10.length < 10) return null;
-    const patient = await this.patients
-      .createQueryBuilder('patient')
-      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
+    const patient = await this.ownPatients(
+      this.patients.createQueryBuilder('patient').where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` }),
+    )
       .orderBy('patient.CreatedAt', 'DESC')
       .getOne();
     return patient
@@ -55,9 +60,9 @@ export class DatabaseHmsAdapter implements HmsAdapter {
   async findPatientsByPhone(phone: string) {
     const last10 = String(phone || '').replace(/\D/g, '').slice(-10);
     if (last10.length < 10) return [];
-    const rows = await this.patients
-      .createQueryBuilder('patient')
-      .where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` })
+    const rows = await this.ownPatients(
+      this.patients.createQueryBuilder('patient').where('patient.PhoneNumber LIKE :suffix', { suffix: `%${last10}` }),
+    )
       .orderBy('patient.CreatedAt', 'ASC')
       .getMany();
     return rows.map((patient) => ({
@@ -70,7 +75,9 @@ export class DatabaseHmsAdapter implements HmsAdapter {
   }
 
   async getPatient(patientId: string) {
-    const patient = this.patients.findOne ? await this.patients.findOne({ where: { patientId } }) : null;
+    const patient = this.patients.findOne
+      ? await this.patients.findOne({ where: this.domainId ? { patientId, domainId: this.domainId } : { patientId } })
+      : null;
     return patient
       ? {
           patientId: patient.patientId,
@@ -83,7 +90,7 @@ export class DatabaseHmsAdapter implements HmsAdapter {
   }
 
   async createPatient(input: Parameters<HmsAdapter['createPatient']>[0]) {
-    const patient = await this.hospital.createPatient(input as any);
+    const patient = await this.hospital.createPatient(input as any, this.domainId);
     return {
       patientId: patient.patientId,
       patientCode: patient.patientCode,
@@ -94,7 +101,7 @@ export class DatabaseHmsAdapter implements HmsAdapter {
   }
 
   listDoctors() {
-    return this.hospital.listDoctors();
+    return this.hospital.listDoctors(undefined, this.domainId);
   }
 
   getDoctorSlots(doctorId: string) {
@@ -115,7 +122,7 @@ export class DatabaseHmsAdapter implements HmsAdapter {
     const previous = this.bookings.get(input.idempotencyKey);
     if (previous) return previous.result;
     const { idempotencyKey, ...payload } = input;
-    const result = await this.hospital.createAppointment(payload as any);
+    const result = await this.hospital.createAppointment(payload as any, this.domainId);
     this.bookings.set(idempotencyKey, { result, at: Date.now() });
     return result;
   }
@@ -156,8 +163,9 @@ export class DatabaseHmsAdapter implements HmsAdapter {
          JOIN dbo.Doctors d ON d.DoctorId = a.DoctorId
          LEFT JOIN dbo.Departments dep ON dep.DepartmentId = a.DepartmentId
         WHERE a.AppointmentDate BETWEEN @0 AND @1
-          AND a.AppointmentStatus IN ('booked', 'rescheduled')`,
-      [fromDate, toDate],
+          AND a.AppointmentStatus IN ('booked', 'rescheduled')
+          ${this.domainId ? 'AND d.DomainId = @2' : ''}`,
+      this.domainId ? [fromDate, toDate, this.domainId] : [fromDate, toDate],
     );
     return rows.map((row) => ({
       appointmentId: String(row.AppointmentId),
@@ -177,11 +185,16 @@ export class DatabaseHmsAdapter implements HmsAdapter {
   async health(): Promise<HmsHealth> {
     const started = Date.now();
     try {
-      await this.hospital.listDoctors();
+      await this.hospital.listDoctors(undefined, this.domainId);
       return { provider: this.provider, ok: true, latencyMs: Date.now() - started };
     } catch (error) {
       return { provider: this.provider, ok: false, latencyMs: Date.now() - started, detail: String((error as Error)?.message || error).slice(0, 200) };
     }
+  }
+
+  /** Only this hospital's patients. */
+  private ownPatients<Q extends { andWhere(condition: string, parameters?: Record<string, unknown>): Q }>(query: Q): Q {
+    return this.domainId ? query.andWhere('patient.DomainId = :domainId', { domainId: this.domainId }) : query;
   }
 
   private pruneBookings(): void {
